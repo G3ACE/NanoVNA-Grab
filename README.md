@@ -57,6 +57,13 @@ on a chart beside the rectangular plot, which hides if only charts are shown; se
   to widen or narrow it around its centre; the device follows as you drag.
   Clicking the bar centres the sweep there. The boxes at its ends set the
   bar's own range, which widens by itself if the sweep goes outside it.
+- Snapshot (Ctrl+S) saves `<label>_YYYYMMDD_HHMMSS` as .png (charts and grid),
+  .csv (marker readings as numbers) and, if ticked in its menu, .s2p (the whole
+  sweep; S12 and S22 are written as 0, as the NanoVNA does not measure them).
+  Its menu also sets the folder and copies the display to the clipboard.
+- Average smooths readings over 1 to 16 sweeps (done in the app; it restarts
+  when the sweep changes). Calibration Recall / Save load or store the
+  NanoVNA's slots 0 to 6, after asking.
 - Back returns to the previous settings (range, points, IF bandwidth and the
   NanoVNA's markers); History lists recent ones. Clicking the selected band
   again goes back to the range before it.

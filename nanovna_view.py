@@ -8,6 +8,7 @@ import math
 import os
 import queue
 import re
+from datetime import datetime
 import signal
 import sys
 import time
@@ -21,15 +22,17 @@ from PyQt6.QtCore import (
     QUrl, pyqtSignal,
 )
 from PyQt6.QtGui import (
-    QColor, QDesktopServices, QFontDatabase, QFontMetrics, QPainter, QPainterPath, QPen, QPolygonF,
+    QColor, QDesktopServices, QFontDatabase, QFontMetrics, QKeySequence, QPainter, QPainterPath, QPen,
+    QPolygonF, QShortcut,
 )
 from PyQt6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QColorDialog, QComboBox,
     QDoubleSpinBox, QGridLayout, QHBoxLayout, QLineEdit, QHeaderView, QLabel, QMainWindow, QPushButton,
-    QMenu, QSizePolicy, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QToolButton,
-    QVBoxLayout, QWidget,
+    QFileDialog, QMenu, QMessageBox, QSizePolicy, QSpinBox, QSplitter, QTableWidget,
+    QTableWidgetItem, QToolButton, QVBoxLayout, QWidget,
 )
 
+import nanovna
 from nanovna import MarkerKeeper, NanoVNA, find_port
 
 H_DIVS, V_DIVS = 10, 8  # graticule, as on the NanoVNA-H4
@@ -308,6 +311,27 @@ class SweepThread(QThread):
             elif reply:
                 self.message.emit(f"{command}: {' '.join(reply)}")
         return ran
+
+    def recall(self, slot):
+        """Queue loading a saved calibration slot: its calibration, sweep and markers."""
+        def run(vna):
+            vna.command(f"recall {slot}")
+            sweep = vna.sweep_settings()
+            self.settings.emit(sweep)
+            self.read_bandwidth(vna)
+            # The slot's markers are the ones wanted now, not the ones before it
+            current = MarkerKeeper.read(vna)
+            self.keeper.adopt(vna, sweep, {n: f for n, (_, f) in current.items()})
+            self.device_markers.emit(dict(self.keeper.wanted))
+            self.message.emit(f"Recalled calibration slot {slot}")
+        self.requests.put(run)
+
+    def save_slot(self, slot):
+        def run(vna):
+            reply = vna.command(f"save {slot}")
+            self.message.emit(f"save {slot}: {' '.join(reply)}" if reply else
+                              f"Saved the calibration and settings to slot {slot}")
+        self.requests.put(run)
 
     def restore(self, state):
         """Queue a return to a saved state: bandwidth, sweep and device markers."""
@@ -1151,6 +1175,8 @@ class TracePanel(QObject):
 # ---- Sweep controls -----------------------------------------------------------
 
 POINTS = [11, 51, 101, 201, 401]
+AVERAGES = [1, 2, 4, 8, 16]
+CAL_SLOTS = 7  # the H4 keeps calibration and settings in slots 0 to 6
 # Frequencies the H4 on DiSlord 1.2.14 accepts (it is specified for 10 kHz to
 # 1.5 GHz). Outside these the firmware changes the value: a start or stop of 0
 # means "leave it unchanged", anything below 1.6 kHz becomes 1.6 kHz, anything
@@ -1203,7 +1229,7 @@ class FreqEdit(QLineEdit):
         self.value = None
         self.setToolTip(tooltip + ". Type e.g. 7.1, 7.1M, 7100k or 7100000 Hz.\n"
                         "A plain number below 100000 is MHz. Escape cancels.")
-        self.setMinimumWidth(130)
+        self.setMinimumWidth(105)  # fits "1234.567 MHz"
         self.editingFinished.connect(self.apply)
 
     def set_value(self, hz, text=None):
@@ -1442,6 +1468,8 @@ class SweepControls(QWidget):
     back = pyqtSignal()
     drag_started = pyqtSignal()
     drag_finished = pyqtSignal()
+    recall = pyqtSignal(int)     # calibration slot
+    save_slot = pyqtSignal(int)
 
     def __init__(self):
         super().__init__()
@@ -1505,6 +1533,25 @@ class SweepControls(QWidget):
         bands.addLayout(self.band_row)
         bands.addWidget(edit)
         bands.addStretch(1)
+        self.average = QComboBox()
+        self.average.addItems([str(n) for n in AVERAGES])
+        self.average.setToolTip("Average this many sweeps (done in this app). Steadier "
+                                "readings, but slower to follow changes")
+        bands.addWidget(QLabel("Average"))
+        bands.addWidget(self.average)
+        bands.addSpacing(12)
+        bands.addWidget(QLabel("Calibration"))
+        for title, signal, tip in (("Recall", self.recall, "Load a saved calibration slot on the NanoVNA"),
+                                   ("Save", self.save_slot, "Save the NanoVNA's calibration and settings to a slot")):
+            button = QToolButton(text=title + " ▾")
+            button.setToolTip(tip)
+            button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+            button.setStyleSheet("QToolButton::menu-indicator { image: none; }")
+            menu = QMenu(button)
+            for slot in range(CAL_SLOTS):
+                menu.addAction(f"Slot {slot}").triggered.connect(lambda _, slot=slot, signal=signal: signal.emit(slot))
+            button.setMenu(menu)
+            bands.addWidget(button)
         grid.addLayout(bands, 1, 0)
 
         # Slider bar, between inputs that set the bar's own range
@@ -1790,7 +1837,40 @@ class MainWindow(QMainWindow):
 
         self.controls = SweepControls()
         self.controls.message.connect(lambda m: self.statusBar().showMessage(m, 5000))
+        self.snap_label = QLineEdit(self.settings.value("snap_label", ""))
+        self.snap_label.setPlaceholderText("label")
+        self.snap_label.setToolTip("Start of the snapshot file names")
+        self.snap_label.setMinimumWidth(100)
+        self.snap_label.setMaximumWidth(160)
+        self.snap_label.returnPressed.connect(self.snapshot)
+        snap = QToolButton(text="Snapshot")
+        snap.setToolTip("Save the display as PNG, the marker readings as CSV, and (if chosen) "
+                        "the whole sweep as Touchstone .s2p (Ctrl+S)")
+        snap.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        snap.clicked.connect(self.snapshot)
+        snap_menu = QMenu(snap)
+        self.snap_folder_action = snap_menu.addAction("Folder…")
+        self.snap_folder_action.triggered.connect(self.choose_snapshot_folder)
+        self.snap_s2p = snap_menu.addAction("Also save the sweep as Touchstone (.s2p)")
+        self.snap_s2p.setCheckable(True)
+        self.snap_s2p.setChecked(self.settings.value("snap_s2p", True, type=bool))
+        self.snap_s2p.toggled.connect(lambda on: self.settings.setValue("snap_s2p", on))
+        snap_menu.addSeparator()
+        snap_menu.addAction("Copy the display to the clipboard").triggered.connect(self.copy_display)
+        snap_menu.addAction("Open the folder").triggered.connect(
+            lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.snapshot_folder()))))
+        snap.setMenu(snap_menu)
+        QShortcut(QKeySequence("Ctrl+S"), self, self.snapshot)
+        self.controls.top_row.addWidget(self.snap_label)
+        self.controls.top_row.addWidget(snap)
         self.controls.top_row.addWidget(self.pause)
+        self.update_folder_action()
+
+        self.averaging = []  # recent raw sweeps with the current settings, for averaging
+        self.controls.average.setCurrentText(str(self.settings.value("average", 1, type=int)))
+        self.controls.average.currentTextChanged.connect(self.set_average)
+        self.controls.recall.connect(self.recall_slot)
+        self.controls.save_slot.connect(self.save_slot)
         central = QWidget()
         central_layout = QVBoxLayout(central)
         central_layout.setContentsMargins(0, 0, 0, 0)
@@ -1862,9 +1942,20 @@ class MainWindow(QMainWindow):
             self.rebuild_table()
         self.save_state()
 
-    def on_sweep(self, sweep):
+    def on_sweep(self, raw):
         if self.pause.isChecked():
             return
+        # Average the last N sweeps with these settings; a read that repeats
+        # the last one (the device has not finished a new sweep) adds nothing
+        key = (raw.start, raw.stop, raw.points)
+        if self.averaging and (self.averaging[-1].start, self.averaging[-1].stop,
+                               self.averaging[-1].points) != key:
+            self.averaging = []
+        if self.averaging and raw.s11 == self.averaging[-1].s11 and raw.s21 == self.averaging[-1].s21:
+            return
+        n = int(self.controls.average.currentText())
+        self.averaging = (self.averaging + [raw])[-n:]
+        sweep = self.average_of(self.averaging)
         self.sweep = sweep
         now = time.monotonic()
         self.sweep_times = [t for t in self.sweep_times if now - t < 5] + [now]
@@ -1875,6 +1966,143 @@ class MainWindow(QMainWindow):
         self.controls.show_sweep(sweep.start, sweep.stop, sweep.points)
         self.note_state(sweep=(sweep.start, sweep.stop, sweep.points))
         self.refresh()
+
+    @staticmethod
+    def average_of(sweeps):
+        """The vector (complex) average of sweeps with the same settings."""
+        if len(sweeps) == 1:
+            return sweeps[0]
+        k = len(sweeps)
+        s11 = [sum(vals) / k for vals in zip(*(s.s11 for s in sweeps))]
+        s21 = [sum(vals) / k for vals in zip(*(s.s21 for s in sweeps))]
+        last = sweeps[-1]
+        return nanovna.Sweep(last.start, last.stop, last.points, last.freqs, s11, s21)
+
+    def set_average(self, text):
+        self.settings.setValue("average", int(text))
+        self.averaging = self.averaging[-int(text):]
+
+    # -- Calibration
+
+    def recall_slot(self, slot):
+        if QMessageBox.question(
+                self, "Recall calibration",
+                f"Load calibration slot {slot} on the NanoVNA?\n\nThis replaces its current "
+                "calibration, sweep and markers; a calibration that was never saved is lost.") \
+                == QMessageBox.StandardButton.Yes:
+            self.averaging = []
+            self.device.recall(slot)
+
+    def save_slot(self, slot):
+        if QMessageBox.question(
+                self, "Save calibration",
+                f"Save the NanoVNA's current calibration and settings to slot {slot}?\n\n"
+                f"Whatever slot {slot} held is overwritten.") == QMessageBox.StandardButton.Yes:
+            self.device.save_slot(slot)
+
+    # -- Snapshots
+
+    def snapshot_folder(self):
+        pictures = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.PicturesLocation)
+        return Path(self.settings.value("snap_folder", str(Path(pictures or Path.home()) / "NanoVNA")))
+
+    def update_folder_action(self):
+        self.snap_folder_action.setText(f"Folder: {self.snapshot_folder()}…")
+
+    def choose_snapshot_folder(self):
+        folder = QFileDialog.getExistingDirectory(self, "Snapshot folder", str(self.snapshot_folder()))
+        if folder:
+            self.settings.setValue("snap_folder", folder)
+            self.update_folder_action()
+
+    def display_image(self):
+        """The charts and the traces and markers grid, as on screen."""
+        return self.splitter.grab().toImage()
+
+    def copy_display(self):
+        QApplication.clipboard().setImage(self.display_image())
+        self.statusBar().showMessage("Copied the display to the clipboard", 3000)
+
+    def snapshot(self):
+        if self.sweep is None:
+            self.statusBar().showMessage("Nothing to save yet", 3000)
+            return
+        self.settings.setValue("snap_label", self.snap_label.text())
+        label = re.sub(r"[^\w.+-]+", "_", self.snap_label.text()).strip("._") or "nanovna"
+        folder = self.snapshot_folder()
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            self.statusBar().showMessage(f"Cannot create {folder}: {e}")
+            return
+        stem, n = f"{label}_{datetime.now():%Y%m%d_%H%M%S}", 1
+        while any((folder / f"{stem}{ext}").exists() for ext in (".png", ".csv", ".s2p")):
+            n += 1
+            stem = f"{label}_{datetime.now():%Y%m%d_%H%M%S}_{n}"
+        saved = []
+        try:
+            if self.display_image().save(str(folder / f"{stem}.png"), "PNG"):
+                saved.append(".png")
+            (folder / f"{stem}.csv").write_text(self.markers_csv(), encoding="utf-8")
+            saved.append(".csv")
+            if self.snap_s2p.isChecked():
+                (folder / f"{stem}.s2p").write_text(self.touchstone(), encoding="utf-8")
+                saved.append(".s2p")
+        except OSError as e:
+            self.statusBar().showMessage(f"Could not save in {folder}: {e}")
+            return
+        self.statusBar().showMessage(f"Saved {stem} ({', '.join(saved)}) in {folder}", 6000)
+
+    def markers_csv(self):
+        """One row per marker: its frequency, then each shown trace's reading as a
+        plain number (Smith as R and X, polar as magnitude and angle)."""
+        import csv
+        import io
+        traces = [(n, t) for n, t in enumerate(self.traces.traces) if t.enabled]
+        values = {n: t.values(self.sweep) for n, t in traces}
+        indices = self.marker_indices()
+        header = ["marker", "frequency_hz", "relative_to"]
+        for n, t in traces:
+            name = f"T{n + 1} {t.source} {t.fmt}"
+            if t.fmt == "SMITH":
+                header += [f"{name} R (ohm)", f"{name} X (ohm)"]
+            elif t.fmt == "POLAR":
+                header += [f"{name} magnitude", f"{name} angle (deg)"]
+            else:
+                unit = FORMATS[t.fmt].unit
+                header.append(f"{name} ({unit})" if unit else name)
+        out = io.StringIO()
+        w = csv.writer(out)
+        w.writerow([f"# NanoVNA viewer snapshot {datetime.now():%Y-%m-%d %H:%M:%S}, "
+                    f"{self.sweep.start}-{self.sweep.stop} Hz, {self.sweep.points} points, "
+                    f"average {len(self.averaging) or 1}"])
+        w.writerow(header)
+        for k, m in enumerate(self.markers):
+            i = indices[k]
+            row = [f"M{k + 1}", self.sweep.freqs[i] if i is not None else "",
+                   f"M{m.ref + 1}" if m.ref is not None else ""]
+            for n, t in traces:
+                v = values[n][i] if i is not None else None
+                if t.fmt == "SMITH":
+                    z = impedance(v) if v is not None else None
+                    row += [f"{z.real:.6g}", f"{z.imag:.6g}"] if z is not None else ["", ""]
+                elif t.fmt == "POLAR":
+                    row += [f"{abs(v):.6g}", f"{math.degrees(cmath.phase(v)):.6g}"] if v is not None else ["", ""]
+                else:
+                    row.append(f"{v:.6g}" if v is not None else "")
+            w.writerow(row)
+        return out.getvalue()
+
+    def touchstone(self):
+        """The sweep as a Touchstone .s2p file. The NanoVNA measures S11 and S21
+        only, so S12 and S22 are written as 0, as other NanoVNA tools do."""
+        s = self.sweep
+        lines = [f"! NanoVNA-H4 sweep saved by NanoVNA viewer, {datetime.now():%Y-%m-%d %H:%M:%S}",
+                 f"! Average of {len(self.averaging) or 1} sweep(s). S12 and S22 are not measured; written as 0.",
+                 "# HZ S RI R 50"]
+        for f, a, b in zip(s.freqs, s.s11, s.s21):
+            lines.append(f"{f} {a.real:.9g} {a.imag:.9g} {b.real:.9g} {b.imag:.9g} 0 0 0 0")
+        return "\n".join(lines) + "\n"
 
     def load_decimals(self):
         saved = json.loads(self.settings.value("decimals", "{}"))
@@ -2350,6 +2578,7 @@ class MainWindow(QMainWindow):
         self.settings.setValue("geometry", self.saveGeometry())
         self.settings.setValue("splitter", self.splitter.saveState())
         self.settings.setValue("plots", self.plots.saveState())
+        self.settings.setValue("snap_label", self.snap_label.text())
         self.device.stop()
         super().closeEvent(event)
 
