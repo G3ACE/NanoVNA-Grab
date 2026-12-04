@@ -141,14 +141,36 @@ class NanoVNA:
         start, stop, points = self.command("sweep")[0].split()[:3]
         return int(start), int(stop), int(points)
 
-    def scan(self, start, stop, points):
+    def read_sweep(self, settings=None):
+        """The device's latest measurements, read while it keeps sweeping.
+
+        Unlike scan(), this sends nothing that re-applies the sweep settings:
+        on DiSlord 1.2.14 every `scan`, `sweep` or `resume` can move each
+        marker down a point (seen at 7.0-7.2 MHz). The price is that a read
+        may combine points from two consecutive sweeps, as the device's own
+        screen does.
+        """
+        start, stop, points = settings or self.sweep_settings()
+        if getattr(self, "_freqs_for", None) != (start, stop, points):
+            self._freqs = [int(l) for l in self.command("frequencies")]
+            self._freqs_for = (start, stop, points)
+        s11 = [complex(*map(float, l.split()[:2])) for l in self.command("data 0")]
+        s21 = [complex(*map(float, l.split()[:2])) for l in self.command("data 1")]
+        if not len(self._freqs) == len(s11) == len(s21) == points:
+            self._freqs_for = None
+            raise NanoVNAError(f"sweep data is {len(s11)} points, expected {points}")
+        return Sweep(start, stop, points, list(self._freqs), s11, s21)
+
+    def scan(self, start, stop, points, timeout=None):
         """Run one complete sweep and return it.
 
         Note: this also sets the device's stored sweep to these values. The
         firmware pauses its own sweep for a scan, so it is resumed afterwards.
         """
         # A narrow IF bandwidth can take a long time per point
-        lines = self.command(f"scan {start} {stop} {points} 7", timeout=max(10, points * 0.25))
+        if timeout is None:
+            timeout = max(10, points * 0.25)
+        lines = self.command(f"scan {start} {stop} {points} 7", timeout=timeout)
         self.command("resume")
         if len(lines) != points:
             raise NanoVNAError(f"scan returned {len(lines)} of {points} points")
@@ -159,3 +181,76 @@ class NanoVNA:
             s11.append(complex(float(a), float(b)))
             s21.append(complex(float(c), float(d)))
         return Sweep(start, stop, points, freqs, s11, s21)
+
+
+class MarkerKeeper:
+    """Puts the device's own markers back after a sweep change has moved them.
+
+    When the sweep range changes, the firmware moves markers it can no longer
+    show (to the nearest end, on DiSlord 1.2.14). This remembers the frequency
+    each marker was set to, and when the sweep covers that frequency again,
+    moves the marker back. A marker moved on the touchscreen while the sweep
+    stays the same is taken as the new setting.
+
+    Setting a marker also makes it the active one, and the firmware cannot
+    report which marker was active, so after a restore the last marker put
+    back is the active one.
+    """
+
+    def __init__(self):
+        self.wanted = {}   # marker number -> frequency (Hz) it was set to
+        self.last = {}     # marker number -> point index at the last check
+        self.sweep = None  # (start, stop, points) at the last check
+
+    @staticmethod
+    def index_of(f, sweep):
+        """Nearest sweep point to f, or None if f is outside the sweep."""
+        start, stop, points = sweep
+        if points < 2 or stop <= start:
+            return 0 if f == start else None
+        step = (stop - start) / (points - 1)
+        if not start - step / 2 <= f <= stop + step / 2:
+            return None
+        return min(points - 1, max(0, round((f - start) / step)))
+
+    def check(self, vna, sweep):
+        """Compare the device's markers with the wanted ones and restore any
+        a sweep change has moved. Returns the marker numbers put back."""
+        current = self.read(vna)
+        sweep_changed = self.sweep is not None and sweep != self.sweep
+        restored = []
+        for n, (i, f) in sorted(current.items()):
+            want = self.wanted.get(n)
+            if want is None:
+                self.wanted[n] = f                  # newly seen marker
+            elif sweep_changed:
+                target = self.index_of(want, sweep)
+                if target is not None and i != target:
+                    vna.command(f"marker {n} {target}")
+                    current[n] = (target, f)
+                    restored.append(n)
+            elif i != self.last.get(n):
+                self.wanted[n] = f                  # moved on the touchscreen
+
+        # Markers switched off on the device are forgotten
+        self.wanted = {n: f for n, f in self.wanted.items() if n in current}
+        self.last = {n: i for n, (i, _) in current.items()}
+        self.sweep = sweep
+        return restored
+
+    @staticmethod
+    def read(vna):
+        """{marker number: (point index, frequency)} for the markers switched on."""
+        current = {}
+        for line in vna.command("marker"):  # e.g. "1 9 28000000"
+            parts = line.split()
+            if len(parts) >= 3 and all(p.isdigit() for p in parts[:3]):
+                current[int(parts[0])] = (int(parts[1]), int(parts[2]))
+        return current
+
+    def adopt(self, vna, sweep, wanted):
+        """Take `wanted` as the markers' settings, just after setting them directly."""
+        current = self.read(vna)
+        self.wanted = {n: f for n, f in wanted.items() if n in current}
+        self.last = {n: i for n, (i, _) in current.items()}
+        self.sweep = sweep

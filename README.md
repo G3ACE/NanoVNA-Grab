@@ -34,5 +34,14 @@ markers set up on the device. LOGMAG and SWR only so far; see
 
 - Click or drag on the plot to move the selected marker; arrow keys step it.
 - Double-click a marker frequency to type one, e.g. `7.1M`.
+- Start, stop, centre and span take `7.1`, `7.1M`, `7100k` or `7100000 Hz`;
+  press Enter to apply, Escape to cancel. A plain number below 100000 is MHz.
+- Back returns to the previous settings (range, points, IF bandwidth and the
+  NanoVNA's markers); History lists recent ones. Clicking the selected band
+  again goes back to the range before it.
+- Band buttons set the sweep to a band. Edit... opens the list
+  (`~/.config/NanoVNA-Grab/bands.json`); changes appear as soon as it is saved.
+- Narrow IF bandwidths are slow: one 101-point sweep takes about 0.2 s at
+  4000 Hz, 2.3 s at 100 Hz and 20 s at 10 Hz.
 
 Only one of the two apps can use the NanoVNA at a time.

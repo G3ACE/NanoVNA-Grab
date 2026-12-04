@@ -139,8 +139,9 @@ Copy to clipboard is also available, as in the grab app.
 A worker thread owns the serial port and loops:
 
 1. Send any queued setting changes.
-2. Read `sweep` (and the other settings every few seconds).
-3. Run `scan <start> <stop> <points> 7` with those settings.
+2. Read `sweep` (and the bandwidth and device markers every 2 s).
+3. Read `data 0` and `data 1` (and `frequencies` when the sweep changes),
+   while the device keeps sweeping.
 4. Emit one sweep object (frequencies, S11, S21, settings) to the UI.
 
 The UI recalculates traces and markers from each sweep. App settings (traces,
@@ -158,25 +159,33 @@ Measured on the H4 at 10–210 MHz, IF bandwidth 4 kHz:
 | `scan <start> <stop> 401 7` | 0.83 s |
 | Polling `data 0` + `data 1` back to back | ~25 reads/s, no stall seen (unlike `capture`) |
 
-Conclusions:
+Conclusions, revised after building stage 3:
 
-1. **Use `scan` for every update.** One command returns one complete, fresh
-   sweep with frequencies, S11 and S21 measured together. This removes the
-   mixed-sweep problem and the need to read `frequencies`. Expected rate is
-   about 4 updates/s at 101 points and 1.2/s at 401, at 4 kHz IF bandwidth.
-   Narrower bandwidths will be slower.
-2. **`scan` changes the device's stored sweep** to whatever it is given (a scan
-   at 401 points left the device at 401). So the app always scans with the
-   device's current settings, and changing points or range in the app is done
-   with the same command.
-3. **Fallback:** `pause`, read `data 0` and `data 1`, `resume`. Measured at
-   ~6.5 updates/s, but the data can still be part old, part new sweep.
+1. **Read the device's data; don't `scan`.** The first version used `scan`,
+   which returns one complete sweep. But on DiSlord 1.2.14, every `scan`,
+   `sweep` or `resume` can move each device marker down one point (seen at
+   7.0–7.2 MHz, not at 7.0–7.3 or 144–146 MHz), so scanning several times a
+   second walked the markers off. `scan` also paused the device's own sweep.
+   Reading `data 0` and `data 1` changes nothing on the device. The cost is
+   that a read can mix points from two consecutive sweeps, as the device's own
+   screen does.
+2. **Changing the sweep moves the device's markers** (out-of-range ones go to
+   the nearest end; in range ones can slip a point). The app remembers each
+   marker's frequency and puts it back when the sweep covers it again.
+3. Scan time depends on IF bandwidth (101 points, 10–210 MHz): 0.22 s at
+   4000 Hz, 0.45 s at 1000 Hz, 2.3 s at 100 Hz, so about 20 s at 10 Hz.
+4. Aborting a command part way while the device is sending (for example by
+   killing the program) can leave the device unresponsive until it is power
+   cycled. On quit, the app lets the command in progress finish.
 
-## Remaining risk
+## Settings history
 
-- If you change settings on the device touchscreen while the app is running,
-  the next `sweep` poll picks them up, but one scan with the old settings can
-  overwrite them. The app should read `sweep` immediately before each `scan`.
+Each range visited is saved with its points, IF bandwidth and the device's
+marker frequencies (one entry per range, newest last, 30 at most, kept between
+runs). Back returns to the previous entry; the History menu lists them all.
+Going back sets the device's bandwidth, sweep and markers. Setting a marker
+also makes it the active one, and the firmware cannot report which was
+active, so afterwards the highest-numbered marker is active.
 
 ## Build order
 

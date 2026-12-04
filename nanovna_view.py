@@ -5,22 +5,29 @@ import argparse
 import json
 import math
 import os
+import queue
+import re
 import signal
 import sys
 import time
 from dataclasses import asdict, dataclass
 
 import serial
-from PyQt6.QtCore import QPointF, QRectF, QSettings, Qt, QThread, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QFontDatabase, QPainter, QPen, QPolygonF
+from pathlib import Path
+
+from PyQt6.QtCore import (
+    QFileSystemWatcher, QPointF, QRectF, QSettings, QStandardPaths, Qt, QThread, QTimer,
+    QUrl, pyqtSignal,
+)
+from PyQt6.QtGui import QColor, QDesktopServices, QFontDatabase, QPainter, QPen, QPolygonF
 from PyQt6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QColorDialog, QComboBox,
-    QDoubleSpinBox, QHBoxLayout, QHeaderView, QLabel, QMainWindow, QPushButton,
-    QSizePolicy, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QToolButton,
+    QDoubleSpinBox, QGridLayout, QHBoxLayout, QLineEdit, QHeaderView, QLabel, QMainWindow, QPushButton,
+    QMenu, QSizePolicy, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QToolButton,
     QVBoxLayout, QWidget,
 )
 
-from nanovna import NanoVNA, find_port
+from nanovna import MarkerKeeper, NanoVNA, find_port
 
 H_DIVS, V_DIVS = 10, 8  # graticule, as on the NanoVNA-H4
 # Trace colours as on the device, then extras
@@ -97,12 +104,21 @@ def fmt_freq(hz):
 
 
 def parse_freq(text):
-    """Accepts '7.1M', '7.1 MHz', '144k', '14.2e6', '1G'."""
-    t = text.strip().lower().replace(" ", "").replace("_", "").removesuffix("hz")
+    """Frequency in Hz from '7.1M', '7.1 MHz', '144k', '14.2e6', '1G' or '7.1'.
+
+    A plain number below 100 000 is taken as MHz; a larger one, or one
+    followed by 'Hz', as Hz.
+    """
+    t = text.strip().lower().replace(" ", "").replace("_", "")
+    explicit_hz = t.endswith("hz")
+    t = t.removesuffix("hz")
     mult = {"k": 1e3, "m": 1e6, "g": 1e9}
     if t and t[-1] in mult:
-        return float(t[:-1]) * mult[t[-1]]
-    return float(t)
+        return round(float(t[:-1]) * mult[t[-1]])
+    v = float(t)
+    if not math.isfinite(v):
+        raise ValueError(text)
+    return round(v if explicit_hz or abs(v) >= 1e5 else v * 1e6)
 
 
 def nearest_index(freqs, f):
@@ -116,6 +132,10 @@ class SweepThread(QThread):
 
     sweep = pyqtSignal(object)
     status = pyqtSignal(str)
+    message = pyqtSignal(str)              # reply to a command, usually an error
+    bandwidth = pyqtSignal(int)            # IF bandwidth in Hz
+    settings = pyqtSignal(tuple)           # (start, stop, points) just after commands ran
+    device_markers = pyqtSignal(dict)      # device marker number -> frequency it is set to
     device_setup = pyqtSignal(list, list)  # `trace` and `marker` output on connect
 
     def __init__(self, port=None):
@@ -124,10 +144,69 @@ class SweepThread(QThread):
         self.paused = False
         self.running = True
         self.vna = None
+        self.requests = queue.Queue()
+        self.ifbw = 4000          # Hz, last read from the device
+        self.keeper = None        # MarkerKeeper for the device's own markers
+
+    def send(self, command):
+        """Queue a device command; it runs before the next scan."""
+        self.requests.put(command)
+
+    def run_requests(self, vna):
+        """Run queued commands; returns True if there were any."""
+        ran = not self.requests.empty()
+        while not self.requests.empty():
+            command = self.requests.get()
+            if callable(command):
+                command(vna)
+                continue
+            reply = vna.command(command)
+            if command.startswith("bandwidth"):
+                self.read_bandwidth(vna)  # it replies with the new setting
+            elif reply:
+                self.message.emit(f"{command}: {' '.join(reply)}")
+        return ran
+
+    def restore(self, state):
+        """Queue a return to a saved state: bandwidth, sweep and device markers."""
+        def run(vna):
+            # Report the new range first, so what follows is saved against it
+            sweep = (state["start"], state["stop"], state["points"])
+            vna.command("sweep {} {} {}".format(*sweep))
+            self.settings.emit(sweep)
+            if state.get("ifbw"):
+                vna.command(f"bandwidth {state['ifbw']} Hz")
+                self.read_bandwidth(vna)
+            wanted = {int(n): f for n, f in state.get("markers", {}).items()}
+            if wanted:  # none saved means not known, so leave the device's alone
+                on = set(MarkerKeeper.read(vna))
+                for n in sorted(on - set(wanted)):
+                    vna.command(f"marker {n} off")
+                for n, f in sorted(wanted.items()):
+                    i = MarkerKeeper.index_of(f, sweep)
+                    vna.command(f"marker {n} {i}" if i is not None else f"marker {n} on")
+                self.keeper.adopt(vna, sweep, wanted)
+            else:
+                self.keeper.check(vna, sweep)
+            self.device_markers.emit(dict(self.keeper.wanted))
+        self.requests.put(run)
+
+    def check_markers(self, vna, sweep):
+        before = dict(self.keeper.wanted)
+        self.keeper.check(vna, sweep)
+        if self.keeper.wanted != before or self.keeper.sweep is None:
+            self.device_markers.emit(dict(self.keeper.wanted))
+
+    def read_bandwidth(self, vna):
+        # e.g. "bandwidth 0 (4000Hz)"
+        m = re.search(r"\((\d+)\s*Hz\)", " ".join(vna.command("bandwidth")))
+        if m:
+            self.ifbw = int(m.group(1)) or 1
+            self.bandwidth.emit(self.ifbw)
 
     def stop(self):
-        # Let the scan in progress finish, so the device is left sweeping.
-        # Only abort it if it is a slow one (narrow IF bandwidth, many points).
+        # Let the command in progress finish: aborting one part way can leave
+        # the device stuck sending, until it is switched off and on again
         self.running = False
         if self.wait(3000):
             return True
@@ -150,13 +229,33 @@ class SweepThread(QThread):
                     self.vna = vna
                     self.status.emit(f"Connected to {port}")
                     self.device_setup.emit(vna.command("trace"), vna.command("marker"))
+                    checked = 0
+                    self.keeper = MarkerKeeper()
+                    settings = vna.sweep_settings()
+                    self.settings.emit(settings)  # first, so the markers have a range to belong to
+                    self.keeper.check(vna, settings)
+                    self.device_markers.emit(dict(self.keeper.wanted))
                     while self.running:
+                        ran = self.run_requests(vna)
+                        # Pick up touchscreen changes to bandwidth and markers,
+                        # and put back markers a sweep change has moved
+                        if ran or time.monotonic() - checked > 2:
+                            settings = vna.sweep_settings()
+                            if ran:  # report the range first: what follows belongs to it
+                                self.settings.emit(settings)
+                            self.read_bandwidth(vna)
+                            self.check_markers(vna, settings)
+                            checked = time.monotonic()
                         if self.paused:
                             self.msleep(50)
                             continue
-                        # Read the settings just before scanning, so a change
-                        # made on the touchscreen is not overwritten by scan
-                        self.sweep.emit(vna.scan(*vna.sweep_settings()))
+                        settings = vna.sweep_settings()
+                        if settings != self.keeper.sweep:  # changed on the touchscreen
+                            self.check_markers(vna, settings)
+                        self.sweep.emit(vna.read_sweep(settings))
+                        # The device sweeps about 5 times a second at 4000 Hz;
+                        # reading faster would only repeat the same data
+                        self.msleep(150)
             except (serial.SerialException, OSError, ValueError) as e:
                 if self.running:
                     self.status.emit(f"{port}: {e}")
@@ -178,7 +277,7 @@ class Plot(QWidget):
         self.sweep = None
         self.traces = []
         self.values = []      # per trace, matching self.traces
-        self.markers = []     # sweep point index of each marker
+        self.markers = []     # sweep point index of each marker; None if out of range
         self.selected = -1
         self.show_values = False  # draw each marker's value beside its flag
         self.font_ = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
@@ -298,7 +397,7 @@ class Plot(QWidget):
         p.drawText(QPointF(area.center().x() - p.fontMetrics().horizontalAdvance(mid) / 2, y), mid)
 
         # Selected marker line
-        if 0 <= self.selected < len(self.markers):
+        if 0 <= self.selected < len(self.markers) and self.markers[self.selected] is not None:
             x = self.x_of(self.markers[self.selected], area)
             p.setPen(QPen(QColor(200, 200, 200), 1, Qt.PenStyle.DashLine))
             p.drawLine(QPointF(x, area.top()), QPointF(x, area.bottom()))
@@ -317,6 +416,8 @@ class Plot(QWidget):
         for t, values in visible:
             colour = QColor(t.colour)
             for m, i in enumerate(self.markers):
+                if i is None:
+                    continue
                 x, yv = self.x_of(i, area), self.y_of(t, values[i], area)
                 box = QRectF(x - 6, yv - 18, 12, 13)
                 p.setPen(QPen(Qt.GlobalColor.white if m == self.selected else colour, 1))
@@ -336,6 +437,8 @@ class Plot(QWidget):
         flags, points = [], []
         for t, values in visible:
             for i in self.markers:
+                if i is None:
+                    continue
                 x, yv = self.x_of(i, area), self.y_of(t, values[i], area)
                 flags.append(QRectF(x - 6, yv - 18, 12, 13))
                 points.append((t, values[i], x, yv))
@@ -537,6 +640,275 @@ class TracePanel(QWidget):
             r.axis.setEnabled(r.trace.axis or not full)
 
 
+# ---- Sweep controls -----------------------------------------------------------
+
+POINTS = [11, 51, 101, 201, 401]
+IF_BANDWIDTHS = [4000, 2000, 1000, 333, 100, 30, 10]  # Hz, as the H4 offers them
+
+# IARU Region 1 amateur bands. Written to bands.json on first use, where they can be edited.
+DEFAULT_BANDS = [
+    ("160m", "1.81", "2.0"), ("80m", "3.5", "3.8"), ("60m", "5.2585", "5.4065"),
+    ("40m", "7.0", "7.2"), ("30m", "10.1", "10.15"), ("20m", "14.0", "14.35"),
+    ("17m", "18.068", "18.168"), ("15m", "21.0", "21.45"), ("12m", "24.89", "24.99"),
+    ("10m", "28.0", "29.7"), ("6m", "50.0", "52.0"), ("4m", "70.0", "70.5"),
+    ("2m", "144.0", "146.0"), ("70cm", "430.0", "440.0"),
+]
+
+
+def bands_file():
+    base = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.GenericConfigLocation)
+    return Path(base or Path.home() / ".config") / "NanoVNA-Grab" / "bands.json"
+
+
+def load_bands(path):
+    """[(name, start Hz, stop Hz)] from the bands file, creating it if missing."""
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(
+            {"_help": "Frequencies are in MHz unless given a unit, e.g. \"144M\" or \"500k\".",
+             "bands": [{"name": n, "start": a, "stop": b} for n, a, b in DEFAULT_BANDS]},
+            indent=2) + "\n")
+    data = json.loads(path.read_text())
+    bands = []
+    for b in data["bands"]:
+        start, stop = parse_freq(str(b["start"])), parse_freq(str(b["stop"]))
+        if start >= stop:
+            raise ValueError(f"{b['name']}: start is not below stop")
+        bands.append((str(b["name"]), start, stop))
+    return bands
+
+
+class FreqEdit(QLineEdit):
+    """A frequency box. Enter or leaving the box applies it; Escape cancels."""
+
+    entered = pyqtSignal(int)
+    invalid = pyqtSignal(str)
+
+    def __init__(self, tooltip):
+        super().__init__()
+        self.value = None
+        self.setToolTip(tooltip + ". Type e.g. 7.1, 7.1M, 7100k or 7100000 Hz.\n"
+                        "A plain number below 100000 is MHz. Escape cancels.")
+        self.setMinimumWidth(130)
+        self.editingFinished.connect(self.apply)
+
+    def set_value(self, hz):
+        self.value = hz
+        if not self.isModified():  # don't overwrite what is being typed
+            self.setText(fmt_freq(hz))
+
+    def apply(self):
+        if not self.isModified():
+            return
+        text = self.text()
+        try:
+            hz = parse_freq(text)
+        except ValueError:
+            self.revert()
+            self.invalid.emit(f"Not a frequency: {text}")
+            return
+        self.setText(fmt_freq(hz))  # also clears the modified flag
+        self.entered.emit(hz)
+
+    def revert(self):
+        self.setModified(False)
+        if self.value is not None:
+            self.setText(fmt_freq(self.value))
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape:
+            self.revert()
+            self.clearFocus()
+        else:
+            super().keyPressEvent(event)
+
+
+class SweepControls(QWidget):
+    """Start/stop, centre/span, points, IF bandwidth and band buttons."""
+
+    command = pyqtSignal(str)  # device command to send
+    message = pyqtSignal(str)
+    back = pyqtSignal()
+
+    def __init__(self):
+        super().__init__()
+        # The sweep shown, and the base for the next edit: the device's, or
+        # the one just asked for if the device has not confirmed it yet
+        self.sweep = None
+        self.pending = False
+        self.before_band = None  # range to go back to when a band is clicked again
+        self.start = FreqEdit("Sweep start")
+        self.stop = FreqEdit("Sweep stop")
+        self.center = FreqEdit("Sweep centre")
+        self.span = FreqEdit("Sweep width")
+        self.points = QComboBox()
+        self.points.addItems([str(n) for n in POINTS])
+        self.points.setToolTip("Points per sweep. More points give finer detail but sweep slower")
+        self.ifbw = QComboBox()
+        self.ifbw.addItems([f"{hz} Hz" for hz in IF_BANDWIDTHS])
+        self.ifbw.setToolTip("IF bandwidth. Narrower is less noisy but sweeps slower")
+
+        for box in (self.start, self.stop, self.center, self.span):
+            box.invalid.connect(self.message)
+        self.start.entered.connect(self.start_entered)
+        self.stop.entered.connect(self.stop_entered)
+        self.center.entered.connect(lambda f: self.set_range(f - self.width_() / 2, f + self.width_() / 2))
+        self.span.entered.connect(lambda f: self.set_range(self.centre_() - f / 2, self.centre_() + f / 2))
+        self.points.activated.connect(self.points_chosen)
+        self.ifbw.activated.connect(
+            lambda i: self.command.emit(f"bandwidth {IF_BANDWIDTHS[i]} Hz"))
+
+        self.band_row = QHBoxLayout()
+        self.band_buttons = []
+        edit = QPushButton("Edit...")
+        edit.setToolTip("Edit the band list in a text editor")
+        edit.clicked.connect(self.edit_bands)
+        self.watcher = QFileSystemWatcher()
+        self.watcher.fileChanged.connect(self.reload_bands)
+
+        grid = QGridLayout(self)
+        grid.setContentsMargins(4, 4, 4, 0)
+        self.back_button = QPushButton("◀ Back")
+        self.back_button.setToolTip("Go back to the previous settings: range, points, "
+                                    "IF bandwidth and the NanoVNA's markers")
+        self.back_button.clicked.connect(self.back)
+        self.history_button = QToolButton(text="History")
+        self.history_button.setToolTip("Recent settings to go back to")
+        self.history_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        row = QHBoxLayout()
+        row.addWidget(self.back_button)
+        row.addWidget(self.history_button)
+        row.addSpacing(8)
+        for label, w in (("Start", self.start), ("Stop", self.stop), ("Centre", self.center),
+                         ("Span", self.span), ("Points", self.points), ("IF bandwidth", self.ifbw)):
+            row.addWidget(QLabel(label))
+            row.addWidget(w)
+            row.addSpacing(8)
+        row.addStretch(1)
+        grid.addLayout(row, 0, 0)
+        bands = QHBoxLayout()
+        bands.addWidget(QLabel("Bands"))
+        bands.addLayout(self.band_row)
+        bands.addWidget(edit)
+        bands.addStretch(1)
+        grid.addLayout(bands, 1, 0)
+        self.setEnabled(False)  # until the device reports its sweep
+        self.reload_bands()
+
+    def width_(self):
+        return self.sweep[1] - self.sweep[0]
+
+    def centre_(self):
+        return (self.sweep[0] + self.sweep[1]) / 2
+
+    def start_entered(self, f):
+        start, stop, _ = self.sweep
+        if f >= stop:  # moving past the stop: keep the width, so 14 after 7-7.2 MHz works
+            stop = f + (stop - start)
+        self.set_range(f, stop)
+
+    def stop_entered(self, f):
+        start, stop, _ = self.sweep
+        if f <= start:
+            start = max(0, f - (stop - start))
+        self.set_range(start, f)
+
+    def set_range(self, start, stop, points=None):
+        start, stop = round(start), round(stop)
+        if start < 0:
+            self.message.emit("Start would be below 0 Hz")
+        elif start > stop:
+            self.message.emit("Span cannot be negative")
+        else:
+            points = points or self.sweep[2]
+            self.pending = True
+            self.command.emit(f"sweep {start} {stop} {points}")
+            self.display(start, stop, points)
+            return
+        self.display(*self.sweep)  # put back what was there
+
+    def points_chosen(self, i):
+        self.set_range(self.sweep[0], self.sweep[1], POINTS[i])
+
+    def show_sweep(self, start, stop, points):
+        """The sweep a scan used. Ignored while a change is on its way."""
+        if not self.pending:
+            self.display(start, stop, points)
+
+    def confirm(self, sweep):
+        """The device's settings, read just after it ran our commands."""
+        self.pending = False
+        self.display(*sweep)
+
+    def display(self, start, stop, points):
+        self.sweep = (start, stop, points)
+        self.setEnabled(True)
+        self.start.set_value(start)
+        self.stop.set_value(stop)
+        self.center.set_value(round((start + stop) / 2))
+        self.span.set_value(stop - start)
+        if str(points) in [self.points.itemText(i) for i in range(self.points.count())]:
+            self.points.setCurrentText(str(points))
+        for button, (_, a, b) in zip(self.band_buttons, self.bands):
+            button.setChecked((a, b) == (start, stop))
+
+    def band_clicked(self, a, b):
+        current = self.sweep[:2]
+        if current == (a, b):
+            # Clicked the band already shown: go back to the range before it
+            if self.before_band:
+                self.set_range(*self.before_band)
+            else:
+                self.display(*self.sweep)  # nothing to go back to; stay selected
+            return
+        self.before_band = current
+        self.set_range(a, b)
+
+    def show_bandwidth(self, hz):
+        if hz in IF_BANDWIDTHS:
+            self.ifbw.setCurrentIndex(IF_BANDWIDTHS.index(hz))
+        else:
+            self.ifbw.setEditText(f"{hz} Hz")
+
+    def reload_bands(self):
+        path = bands_file()
+        try:
+            self.bands = load_bands(path)
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            self.message.emit(f"Could not read {path}: {e}")
+            if not hasattr(self, "bands"):
+                self.bands = [(n, parse_freq(a), parse_freq(b)) for n, a, b in DEFAULT_BANDS]
+            else:
+                return
+        finally:
+            # Editors often save by replacing the file, which ends the watch
+            if path.exists() and str(path) not in self.watcher.files():
+                self.watcher.addPath(str(path))
+        for b in self.band_buttons:
+            b.deleteLater()
+        self.band_buttons = []
+        for name, a, b in self.bands:
+            button = QPushButton(name)
+            button.setCheckable(True)
+            button.setToolTip(f"{fmt_freq(a)} to {fmt_freq(b)}.\n"
+                              "Click again to go back to the range you had before.")
+            button.setStyleSheet("QPushButton { padding: 2px 6px; }"
+                                 "QPushButton:checked { background: #3d7edb; color: white;"
+                                 " border: 1px solid #2a5fa8; border-radius: 3px; }")
+            button.clicked.connect(lambda _, a=a, b=b: self.band_clicked(a, b))
+            self.band_row.addWidget(button)
+            self.band_buttons.append(button)
+        if self.sweep:
+            self.display(*self.sweep)
+
+    def edit_bands(self):
+        path = bands_file()
+        if not path.exists():
+            self.reload_bands()
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
+            self.message.emit(f"Could not open an editor; the file is {path}")
+
+
 # ---- Main window -------------------------------------------------------------
 
 class MainWindow(QMainWindow):
@@ -547,6 +919,9 @@ class MainWindow(QMainWindow):
         self.sweep = None
         self.updating = False
         self.sweep_times = []
+        # Settings visited, oldest first, one per range; the last is the current one
+        self.history = json.loads(self.settings.value("history", "[]"))
+        self.state = None
 
         # Targets the markers were set to; each snaps to the nearest sweep point
         self.markers = json.loads(self.settings.value("markers", "[]"))
@@ -609,9 +984,19 @@ class MainWindow(QMainWindow):
         self.splitter.addWidget(top)
         self.splitter.addWidget(bottom)
         self.splitter.setStretchFactor(0, 3)
-        self.setCentralWidget(self.splitter)
 
+        self.controls = SweepControls()
+        self.controls.message.connect(lambda m: self.statusBar().showMessage(m, 5000))
+        central = QWidget()
+        central_layout = QVBoxLayout(central)
+        central_layout.setContentsMargins(0, 0, 0, 0)
+        central_layout.addWidget(self.controls)
+        central_layout.addWidget(self.splitter, 1)
+        self.setCentralWidget(central)
+
+        self.rate = QLabel()
         self.connection = QLabel()
+        self.statusBar().addPermanentWidget(self.rate)
         self.statusBar().addPermanentWidget(self.connection)
 
         if saved_traces is not None:
@@ -632,6 +1017,18 @@ class MainWindow(QMainWindow):
         self.device = SweepThread(port)
         self.device.sweep.connect(self.on_sweep)
         self.device.status.connect(self.connection.setText)
+        self.device.message.connect(lambda m: self.statusBar().showMessage(m, 5000))
+        self.device.bandwidth.connect(self.controls.show_bandwidth)
+        self.device.settings.connect(self.controls.confirm)
+        self.device.settings.connect(lambda sw: self.note_state(sweep=sw))
+        self.device.bandwidth.connect(lambda hz: self.note_state(ifbw=hz))
+        self.device.device_markers.connect(lambda m: self.note_state(markers=m))
+        self.controls.back.connect(lambda: self.go_to(len(self.history) - 2))
+        self.history_menu = QMenu(self)
+        self.history_menu.aboutToShow.connect(self.fill_history_menu)
+        self.controls.history_button.setMenu(self.history_menu)
+        self.update_back()
+        self.controls.command.connect(self.device.send)
         self.device.device_setup.connect(self.on_device_setup)
         self.device.start()
 
@@ -665,7 +1062,9 @@ class MainWindow(QMainWindow):
         rate = ""
         if len(self.sweep_times) > 1:
             rate = f" · {(len(self.sweep_times) - 1) / (now - self.sweep_times[0]):.1f} sweeps/s"
-        self.statusBar().showMessage(f"{sweep.points} points{rate}")
+        self.rate.setText(f"{sweep.points} points{rate}")
+        self.controls.show_sweep(sweep.start, sweep.stop, sweep.points)
+        self.note_state(sweep=(sweep.start, sweep.stop, sweep.points))
         self.refresh()
 
     def decimal_controls(self):
@@ -694,6 +1093,71 @@ class MainWindow(QMainWindow):
         self.plot.update()
         self.settings.setValue("show_values", on)
 
+    # -- History
+
+    HISTORY_SIZE = 30
+
+    def note_state(self, sweep=None, ifbw=None, markers=None):
+        """Record the device's settings as the newest history entry."""
+        s = self.state
+        if s is None and sweep is None:
+            return  # nothing to attach it to yet
+        if sweep is not None and (s is None or tuple(sweep) != (s["start"], s["stop"], s["points"])):
+            # A new range; the markers and bandwidth carry over until reported
+            s = {"start": sweep[0], "stop": sweep[1], "points": sweep[2],
+                 "ifbw": s["ifbw"] if s else None, "markers": dict(s["markers"]) if s else {}}
+        else:
+            s = dict(s)
+        if ifbw is not None:
+            s["ifbw"] = ifbw
+        if markers is not None:
+            s["markers"] = {str(n): f for n, f in markers.items()}
+        if s == self.state:
+            return
+        self.state = s
+        key = (s["start"], s["stop"], s["points"])
+        self.history = [h for h in self.history if (h["start"], h["stop"], h["points"]) != key]
+        self.history = (self.history + [s])[-self.HISTORY_SIZE:]
+        self.settings.setValue("history", json.dumps(self.history))
+        self.update_back()
+
+    @staticmethod
+    def describe(h):
+        mhz = lambda f: f"{f / 1e6:.6f}".rstrip("0").rstrip(".")
+        text = f"{mhz(h['start'])}–{mhz(h['stop'])} MHz, {h['points']} points"
+        if h.get("ifbw"):
+            text += f", {h['ifbw']} Hz"
+        if h.get("markers"):
+            text += ", markers " + ", ".join(mhz(f) for _, f in sorted(h["markers"].items()))
+        return text
+
+    def update_back(self):
+        has = len(self.history) > 1
+        self.controls.back_button.setEnabled(has)
+        if has:
+            self.controls.back_button.setToolTip("Go back to " + self.describe(self.history[-2]))
+
+    def fill_history_menu(self):
+        self.history_menu.clear()
+        for i in range(len(self.history) - 1, -1, -1):
+            h = self.history[i]
+            action = self.history_menu.addAction(self.describe(h))
+            if i == len(self.history) - 1:
+                action.setText(action.text() + "  (current)")
+                action.setEnabled(False)
+            else:
+                action.triggered.connect(lambda _, i=i: self.go_to(i))
+        if not self.history:
+            self.history_menu.addAction("No history yet").setEnabled(False)
+
+    def go_to(self, i):
+        if 0 <= i < len(self.history) - 1:
+            state = self.history[i]
+            self.controls.pending = True
+            self.controls.display(state["start"], state["stop"], state["points"])
+            self.device.restore(state)
+            self.statusBar().showMessage("Back to " + self.describe(state), 5000)
+
     def set_paused(self, paused):
         self.device.paused = paused
         self.pause.setText("Resume" if paused else "Pause")
@@ -703,7 +1167,11 @@ class MainWindow(QMainWindow):
     def marker_indices(self):
         if self.sweep is None:
             return []
-        return [nearest_index(self.sweep.freqs, f) for f in self.markers]
+        # A marker more than half a step outside the sweep is out of range
+        freqs = self.sweep.freqs
+        half = (freqs[-1] - freqs[0]) / (len(freqs) - 1) / 2 if len(freqs) > 1 else 0
+        return [nearest_index(freqs, f) if freqs[0] - half <= f <= freqs[-1] + half else None
+                for f in self.markers]
 
     def selected_marker(self):
         rows = self.table.selectionModel().selectedRows()
@@ -797,14 +1265,20 @@ class MainWindow(QMainWindow):
             item = self.table.item(r, 1)
             if item is None:
                 continue
-            item.setText(fmt_freq(self.sweep.freqs[indices[r]]) if self.sweep else fmt_freq(f))
+            i = indices[r] if self.sweep else None
+            item.setText(fmt_freq(self.sweep.freqs[i]) if i is not None else fmt_freq(f))
+            item.setForeground(QColor("gray") if self.sweep and i is None else
+                               self.table.palette().text().color())
             c = 2
             for t, v in zip(traces, values or [None] * len(traces)):
                 if not t.enabled:
                     continue
                 cell = self.table.item(r, c)
                 if cell is not None:
-                    cell.setText(format_value(t.fmt, v[indices[r]]) if v else "")
+                    if i is not None and v:
+                        cell.setText(format_value(t.fmt, v[i]))
+                    else:
+                        cell.setText("out of range" if self.sweep and c == 2 else "")
                 c += 1
         self.updating = False
         self.plot.set_data(self.sweep, traces, values, indices, self.selected_marker())
@@ -818,6 +1292,7 @@ class MainWindow(QMainWindow):
         self.settings.setValue("markers", json.dumps(self.markers))
 
     def closeEvent(self, event):
+        self.hide()  # a slow scan may take a while to finish; don't make the user wait
         self.save_state()
         self.settings.setValue("geometry", self.saveGeometry())
         self.settings.setValue("splitter", self.splitter.saveState())
