@@ -2,6 +2,7 @@
 """NanoVNA Viewer: live sweep display with marker readouts on every trace."""
 
 import argparse
+import cmath
 import json
 import math
 import os
@@ -10,7 +11,7 @@ import re
 import signal
 import sys
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 
 import serial
 from pathlib import Path
@@ -38,41 +39,117 @@ GRID = QColor(110, 110, 110)
 
 # ---- Formats -------------------------------------------------------------
 
-def logmag(g):
+Z0 = 50  # ohms, the reference impedance
+
+
+def impedance(g):
+    """Impedance from a reflection coefficient."""
+    return Z0 * (1 + g) / (1 - g) if g != 1 else complex(math.inf, 0)
+
+
+def logmag(g, f):
     a = abs(g)
     return 20 * math.log10(a) if a > 0 else -math.inf
 
 
-def swr(g):
+def return_loss(g, f):
+    return -logmag(g, f)
+
+
+def phase(g, f):
+    return math.degrees(cmath.phase(g))
+
+
+def swr(g, f):
     a = abs(g)
     return (1 + a) / (1 - a) if a < 1 else math.inf
 
 
+def series_l(g, f):
+    """Inductance in nH that has the reactance measured; negative when capacitive."""
+    return impedance(g).imag / (2 * math.pi * f) * 1e9
+
+
+def series_c(g, f):
+    """Capacitance in pF that has the reactance measured; negative when inductive."""
+    x = impedance(g).imag
+    return -1 / (2 * math.pi * f * x) * 1e12 if x else math.inf
+
+
+def group_delay(data, freqs):
+    """-dφ/dω in ns, from the phase change between each point's neighbours."""
+    n, out = len(data), []
+    for i in range(n):
+        a, b = max(0, i - 1), min(n - 1, i + 1)
+        if a == b or freqs[a] == freqs[b] or data[a] == 0 or data[b] == 0:
+            out.append(0.0)
+            continue
+        dphi = cmath.phase(data[b] / data[a])  # the ratio keeps it within ±π
+        out.append(-dphi / (2 * math.pi * (freqs[b] - freqs[a])) * 1e9)
+    return out
+
+
 @dataclass(frozen=True)
 class Format:
-    calc: object       # complex reflection/transmission -> float
+    calc: object       # (complex S parameter, frequency Hz) -> float
     unit: str
     ref_value: float   # value at the reference line
     scale: float       # default units per division
     ref_pos: float     # default reference line, divisions from the bottom
     decimals: int      # default decimal places for readouts
     sources: tuple     # S parameters it makes sense for
+    title: str         # what it is, for tooltips
+    series: object = None  # (data, freqs) -> list, for formats that need neighbours
 
 
+BOTH = ("S11", "S21")
 FORMATS = {
-    "LOGMAG": Format(logmag, "dB", 0, 10, 7, 1, ("S11", "S21")),
-    "SWR": Format(swr, "", 1, 0.25, 0, 2, ("S11",)),
+    "LOGMAG": Format(logmag, "dB", 0, 10, 7, 1, BOTH, "Log magnitude"),
+    "RL": Format(return_loss, "dB", 0, 5, 0, 1, ("S11",), "Return loss: how far below the signal the reflection is"),
+    "SWR": Format(swr, "", 1, 0.25, 0, 2, ("S11",), "Standing wave ratio"),
+    "PHASE": Format(phase, "°", 0, 45, 4, 1, BOTH, "Phase angle"),
+    "DELAY": Format(None, "ns", 0, 10, 4, 2, BOTH, "Group delay", group_delay),
+    "R": Format(lambda g, f: impedance(g).real, "Ω", 0, 25, 0, 1, ("S11",), "Resistance"),
+    "X": Format(lambda g, f: impedance(g).imag, "Ω", 0, 25, 4, 1, ("S11",),
+                "Reactance: positive is inductive, negative capacitive"),
+    "|Z|": Format(lambda g, f: abs(impedance(g)), "Ω", 0, 25, 0, 1, ("S11",), "Impedance magnitude"),
+    "Ls": Format(series_l, "nH", 0, 100, 4, 1, ("S11",),
+                 "Equivalent series inductance; negative means the load is capacitive"),
+    "Cs": Format(series_c, "pF", 0, 100, 4, 1, ("S11",),
+                 "Equivalent series capacitance; negative means the load is inductive"),
+    "LINEAR": Format(lambda g, f: abs(g), "", 0, 0.125, 0, 3, BOTH, "Linear magnitude"),
+    "REAL": Format(lambda g, f: g.real, "", 0, 0.25, 4, 3, BOTH, "Real part"),
+    "IMAG": Format(lambda g, f: g.imag, "", 0, 0.25, 4, 3, BOTH, "Imaginary part"),
 }
 
 # Decimal places shown for each format; the user can change these
 decimals = {name: f.decimals for name, f in FORMATS.items()}
 
 
-def format_value(fmt, v):
+def format_value(fmt, v, signed=False):
+    if math.isnan(v):
+        return "—"
     if math.isinf(v):
         return "∞" if v > 0 else "-∞"
     unit = FORMATS[fmt].unit
-    return f"{v:.{decimals[fmt]}f}" + (f" {unit}" if unit else "")
+    return f"{v:{'+' if signed else ''}.{decimals[fmt]}f}" + (f" {unit}" if unit else "")
+
+
+def difference(fmt, v, ref):
+    """v - ref for a delta marker; phase differences wrap to ±180°."""
+    if math.isinf(v) or math.isinf(ref):
+        return math.nan
+    d = v - ref
+    return (d + 180) % 360 - 180 if fmt == "PHASE" else d
+
+
+@dataclass
+class Marker:
+    freq: float               # Hz it was set to; it sits on the nearest sweep point
+    ref: int | None = None    # index of the marker it is relative to (a delta marker)
+    track: str | None = None  # "min" or "max": follows that of a trace on every sweep
+    track_trace: int = 0      # index of the trace it follows
+    before_track: float | None = None  # where it was when the search started
 
 
 @dataclass
@@ -87,8 +164,10 @@ class Trace:
 
     def values(self, sweep):
         data = sweep.s11 if self.source == "S11" else sweep.s21
-        calc = FORMATS[self.fmt].calc
-        return [calc(g) for g in data]
+        f = FORMATS[self.fmt]
+        if f.series:
+            return f.series(data, sweep.freqs)
+        return [f.calc(g, fr) for g, fr in zip(data, sweep.freqs)]
 
     def label(self):
         f = FORMATS[self.fmt]
@@ -291,6 +370,7 @@ class Plot(QWidget):
     """Rectangular plot in the style of the NanoVNA screen."""
 
     marker_dragged = pyqtSignal(float)   # frequency under the mouse
+    marker_selected = pyqtSignal(int)    # marker clicked; -1 to select none
     marker_step = pyqtSignal(int)        # -1 / +1 from the arrow keys
 
     def __init__(self):
@@ -301,21 +381,28 @@ class Plot(QWidget):
         self.markers = []     # sweep point index of each marker; None if out of range
         self.selected = -1
         self.show_values = False  # draw each marker's value beside its flag
+        self.show_lines = False   # a line through every marker, its frequency along the top
         self.font_ = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
         self.font_.setPointSize(9)
         self.setMinimumSize(480, 320)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.setToolTip("Click or drag to move the selected marker; arrow keys step it")
+        self.flag_hits = []   # (rectangle, marker) of each flag drawn, for clicks
+        self.dragging = False
+        self.setToolTip("Click a marker's flag or line to select it; drag, or use the arrow keys, "
+                        "to move it.\nClick outside the grid, or press Escape, to select none.")
 
-    def set_data(self, sweep, traces, values, markers, selected):
+    def set_data(self, sweep, traces, values, markers, selected, refs=None):
         self.sweep, self.traces, self.values = sweep, traces, values
         self.markers, self.selected = markers, selected
+        self.refs = refs or [None] * len(markers)  # per marker: index of its reference
         self.update()
 
     def area(self):
         line = self.fontMetrics().height()
-        return QRectF(56, 6 + 2 * line, self.width() - 112, self.height() - 20 - 6 * line)
+        extra = 2 * line if self.show_lines else 0  # two rows of marker frequencies
+        return QRectF(56, 6 + 2 * line + extra, self.width() - 112,
+                      self.height() - 20 - 6 * line - extra)
 
     def x_of(self, i, area):
         n = len(self.sweep.freqs)
@@ -417,8 +504,10 @@ class Plot(QWidget):
         mid = f"{s.points}p"
         p.drawText(QPointF(area.center().x() - p.fontMetrics().horizontalAdvance(mid) / 2, y), mid)
 
-        # Selected marker line
-        if 0 <= self.selected < len(self.markers) and self.markers[self.selected] is not None:
+        # Marker lines: every marker's if turned on, else just the selected one's
+        if self.show_lines:
+            self.draw_marker_lines(p, area, labels=False)
+        elif 0 <= self.selected < len(self.markers) and self.markers[self.selected] is not None:
             x = self.x_of(self.markers[self.selected], area)
             p.setPen(QPen(QColor(200, 200, 200), 1, Qt.PenStyle.DashLine))
             p.drawLine(QPointF(x, area.top()), QPointF(x, area.bottom()))
@@ -434,6 +523,7 @@ class Plot(QWidget):
         p.restore()
 
         # Marker flags on every visible trace
+        self.flag_hits = []
         for t, values in visible:
             colour = QColor(t.colour)
             for m, i in enumerate(self.markers):
@@ -441,6 +531,7 @@ class Plot(QWidget):
                     continue
                 x, yv = self.x_of(i, area), self.y_of(t, values[i], area)
                 box = QRectF(x - 6, yv - 18, 12, 13)
+                self.flag_hits.append((box.adjusted(-2, -2, 2, 6), m))
                 p.setPen(QPen(Qt.GlobalColor.white if m == self.selected else colour, 1))
                 p.setBrush(Qt.GlobalColor.black)
                 p.drawRect(box)
@@ -450,6 +541,52 @@ class Plot(QWidget):
 
         if self.show_values:
             self.draw_values(p, visible, area)
+        if self.show_lines:  # last, so flags at the top of the grid can't cover them
+            self.draw_marker_lines(p, area, labels=True)
+
+    def draw_marker_lines(self, p, area, labels):
+        """A dashed line through each marker, the selected one bolder, with the
+        marker's frequency above the grid as a second frequency scale."""
+        fm = p.fontMetrics()
+        freqs = self.sweep.freqs
+        step = (freqs[-1] - freqs[0]) / (len(freqs) - 1) if len(freqs) > 1 else 0
+        row_y = [area.top() - 3 - fm.descent(), area.top() - 3 - fm.descent() - fm.height()]
+        row_end = [-math.inf, -math.inf]  # right edge of the last label in each row
+        # The selected marker last, so its line and label are on top
+        order = sorted((m for m, i in enumerate(self.markers) if i is not None),
+                       key=lambda m: (m == self.selected, self.markers[m]))
+        texts = []
+        for m in order:
+            i, selected = self.markers[m], m == self.selected
+            x = self.x_of(i, area)
+            if not labels:
+                if selected:
+                    p.setPen(QPen(Qt.GlobalColor.white, 2, Qt.PenStyle.DashLine))
+                else:
+                    p.setPen(QPen(QColor(200, 200, 200), 1, Qt.PenStyle.DashLine))
+                p.drawLine(QPointF(x, area.top()), QPointF(x, area.bottom()))
+            text = fmt_measured(freqs[i], step).removesuffix(" MHz").replace(" ", "")
+            texts.append((x, text, selected))
+        if not labels:
+            return
+        # Place labels left to right: the lower row if there is room, else the upper
+        for x, text, selected in sorted(texts):
+            w = fm.horizontalAdvance(text)
+            left = max(area.left() - 20, min(x - w / 2, area.right() + 40 - w))
+            row = 0 if left > row_end[0] + 6 else 1 if left > row_end[1] + 6 else 0
+            row_end[row] = left + w
+            font = p.font()
+            font.setBold(selected)
+            p.setFont(font)
+            w = p.fontMetrics().horizontalAdvance(text)
+            p.fillRect(QRectF(left - 2, row_y[row] - fm.ascent(), w + 4, fm.height()), Qt.GlobalColor.black)
+            p.setPen(Qt.GlobalColor.white if selected else QColor(170, 170, 170))
+            p.drawText(QPointF(left, row_y[row]), text)
+        font = p.font()
+        font.setBold(False)
+        p.setFont(font)
+        p.setPen(QColor(170, 170, 170))
+        p.drawText(QPointF(4, row_y[0]), "MHz")  # left of the labels, which stop 20 px short of the grid
 
     def draw_values(self, p, visible, area):
         """Label each marker flag with its value: above the flag, or below the
@@ -457,18 +594,24 @@ class Plot(QWidget):
         fm = p.fontMetrics()
         flags, points = [], []
         for t, values in visible:
-            for i in self.markers:
+            for m, i in enumerate(self.markers):
                 if i is None:
                     continue
                 x, yv = self.x_of(i, area), self.y_of(t, values[i], area)
                 flags.append(QRectF(x - 6, yv - 18, 12, 13))
-                points.append((t, values[i], x, yv))
+                r = self.refs[m] if m < len(self.refs) else None
+                ri = self.markers[r] if r is not None and r < len(self.markers) else None
+                if r is not None:  # a delta marker: show the difference
+                    text = ("Δ" + format_value(t.fmt, difference(t.fmt, values[i], values[ri]), True)
+                            if ri is not None else "Δ —")
+                else:
+                    text = format_value(t.fmt, values[i])
+                points.append((t, text, x, yv))
 
         # Labels stay within the grid, clear of the legend and frequency scale
         bounds = QRectF(area.left(), area.top() - 6, area.width(), area.height() + 12)
         taken = list(flags)
-        for (t, v, x, yv), own_flag in zip(points, flags):
-            text = format_value(t.fmt, v)
+        for (t, text, x, yv), own_flag in zip(points, flags):
             w, h = fm.horizontalAdvance(text) + 6, fm.height()
             left = max(area.left(), min(x - w / 2, area.right() - w))  # clear of the scales
             # Above the flag, else below the marker; if both are taken, try
@@ -494,20 +637,52 @@ class Plot(QWidget):
         return s.freqs[0] + frac * (s.freqs[-1] - s.freqs[0])
 
     def mousePressEvent(self, event):
-        if self.sweep and event.button() == Qt.MouseButton.LeftButton:
-            self.marker_dragged.emit(self.freq_at(event.position().x()))
+        self.dragging = False
+        if not self.sweep or event.button() != Qt.MouseButton.LeftButton:
+            return
+        pos, area = event.position(), self.area()
+        if not area.adjusted(-3, -3, 3, 3).contains(pos):
+            self.marker_selected.emit(-1)  # outside the grid: select none
+            return
+        for rect, m in reversed(self.flag_hits):  # topmost first
+            if rect.contains(pos):
+                self.marker_selected.emit(m)
+                self.dragging = True
+                return
+        if 0 <= self.selected < len(self.markers):
+            self.dragging = True
+            self.marker_dragged.emit(self.freq_at(pos.x()))
+            return
+        # None selected: pick the marker whose line is nearest, if close
+        near = [(abs(self.x_of(i, area) - pos.x()), m) for m, i in enumerate(self.markers) if i is not None]
+        if near and min(near)[0] <= 15:
+            self.marker_selected.emit(min(near)[1])
+            self.dragging = True
 
     def mouseMoveEvent(self, event):
-        if self.sweep and event.buttons() & Qt.MouseButton.LeftButton:
+        if self.dragging and event.buttons() & Qt.MouseButton.LeftButton and \
+                0 <= self.selected < len(self.markers):
             self.marker_dragged.emit(self.freq_at(event.position().x()))
+
+    def mouseReleaseEvent(self, event):
+        self.dragging = False
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Left:
             self.marker_step.emit(-1)
         elif event.key() == Qt.Key.Key_Right:
             self.marker_step.emit(1)
+        elif event.key() == Qt.Key.Key_Escape:
+            self.marker_selected.emit(-1)
         else:
             super().keyPressEvent(event)
+
+
+def discard(widget):
+    """Remove a widget now: deleteLater() alone leaves it on screen until the
+    event loop gets round to it."""
+    widget.hide()
+    widget.deleteLater()
 
 
 # ---- Trace list -----------------------------------------------------------
@@ -528,6 +703,8 @@ class TraceRow(QWidget):
         self.source.addItems(["S11", "S21"])
         self.fmt = QComboBox()
         self.fmt.addItems(FORMATS)
+        for i, f in enumerate(FORMATS.values()):
+            self.fmt.setItemData(i, f.title, Qt.ItemDataRole.ToolTipRole)
         self.scale = QDoubleSpinBox(decimals=3, minimum=0.001, maximum=1000)
         self.scale.setToolTip("Units per division")
         self.ref = QDoubleSpinBox(decimals=1, minimum=-20, maximum=20, singleStep=1)
@@ -618,7 +795,7 @@ class TracePanel(QWidget):
 
     def set_traces(self, traces):
         for r in self.rows:
-            r.deleteLater()
+            discard(r)
         self.rows = []
         for t in traces:
             self._append(t)
@@ -642,7 +819,7 @@ class TracePanel(QWidget):
 
     def remove(self, row):
         self.rows.remove(row)
-        row.deleteLater()
+        discard(row)
         self.renumber()
         self.changed.emit()
 
@@ -1149,7 +1326,7 @@ class SweepControls(QWidget):
             if path.exists() and str(path) not in self.watcher.files():
                 self.watcher.addPath(str(path))
         for b in self.band_buttons:
-            b.deleteLater()
+            discard(b)
         self.band_buttons = []
         for name, a, b in self.bands:
             button = QPushButton(name)
@@ -1182,6 +1359,9 @@ class MainWindow(QMainWindow):
         self.settings = QSettings("NanoVNA-Grab", "NanoVNA-Viewer")
         self.sweep = None
         self.updating = False
+        self.has_delta = False       # marker table layout, set by rebuild_table
+        self.first_value_col = 4
+        self.ref_boxes, self.search_boxes = [], []
         self.sweep_times = []
         # Settings visited, oldest first, one per range; the last is the current one
         self.history = json.loads(self.settings.value("history", "[]"))
@@ -1190,14 +1370,16 @@ class MainWindow(QMainWindow):
         # replaces the drag's entry rather than adding one
         self.hold_until = 0
         self.drag_entry = None
+        self.restoring = None  # range of a history entry being gone back to
 
         # Targets the markers were set to; each snaps to the nearest sweep point
-        self.markers = json.loads(self.settings.value("markers", "[]"))
+        self.markers = self.load_markers(json.loads(self.settings.value("markers", "[]")))
         saved_traces = self.settings.value("traces")
         self.have_setup = saved_traces is not None
 
         self.plot = Plot()
         self.plot.marker_dragged.connect(self.drag_marker)
+        self.plot.marker_selected.connect(self.select_marker)
         self.plot.marker_step.connect(self.step_marker)
 
         self.traces = TracePanel()
@@ -1205,6 +1387,10 @@ class MainWindow(QMainWindow):
 
         self.pause = QPushButton("Pause")
         self.show_values = QCheckBox("Marker values on plot")
+        self.show_lines = QCheckBox("Marker lines")
+        self.show_lines.setToolTip("A line through every marker, with its frequency along the top; "
+                                   "the selected marker's is bolder")
+        self.show_lines.toggled.connect(self.set_show_lines)
         self.show_values.setToolTip("Show each marker's value beside its flag")
         self.show_values.toggled.connect(self.set_show_values)
         self.pause.setCheckable(True)
@@ -1226,10 +1412,13 @@ class MainWindow(QMainWindow):
         controls = QHBoxLayout()
         controls.addWidget(self.pause)
         controls.addWidget(self.show_values)
+        controls.addWidget(self.show_lines)
         controls.addStretch(1)
         right.addLayout(controls)
         right.addWidget(self.traces, 1)
-        right.addLayout(self.decimal_controls())
+        self.decimal_row = QHBoxLayout()
+        right.addLayout(self.decimal_row)
+        self.load_decimals()
         top = QWidget()
         top_layout = QHBoxLayout(top)
         top_layout.setContentsMargins(0, 0, 0, 0)
@@ -1280,6 +1469,7 @@ class MainWindow(QMainWindow):
         if self.settings.value("splitter"):
             self.splitter.restoreState(self.settings.value("splitter"))
         self.show_values.setChecked(self.settings.value("show_values", False, type=bool))
+        self.show_lines.setChecked(self.settings.value("show_lines", False, type=bool))
         self.rebuild_table()
 
         self.device = SweepThread(port)
@@ -1319,7 +1509,7 @@ class MainWindow(QMainWindow):
         if traces:
             self.traces.set_traces(traces)
         if not self.markers:
-            self.markers = [float(l.split()[2]) for l in marker_lines if len(l.split()) == 3]
+            self.markers = [Marker(float(l.split()[2])) for l in marker_lines if len(l.split()) == 3]
             self.rebuild_table()
         self.save_state()
 
@@ -1337,26 +1527,38 @@ class MainWindow(QMainWindow):
         self.note_state(sweep=(sweep.start, sweep.stop, sweep.points))
         self.refresh()
 
-    def decimal_controls(self):
-        """A row of spin boxes setting the decimal places for each format."""
+    def load_decimals(self):
         saved = json.loads(self.settings.value("decimals", "{}"))
-        row = QHBoxLayout()
-        row.addWidget(QLabel("Decimal places:"))
         for name in FORMATS:
             if isinstance(saved.get(name), int):
                 decimals[name] = saved[name]
+
+    def rebuild_decimals(self):
+        """Spin boxes for the decimal places of each format the traces use."""
+        while self.decimal_row.count():
+            w = self.decimal_row.takeAt(0).widget()
+            if w:
+                discard(w)
+        used = list(dict.fromkeys(t.fmt for t in self.traces.traces))
+        if used:
+            self.decimal_row.addWidget(QLabel("Decimal places:"))
+        for name in used:
             box = QSpinBox(minimum=0, maximum=6, value=decimals[name])
             box.setToolTip(f"Decimal places for {name} values in the table and on the plot")
             box.valueChanged.connect(lambda n, name=name: self.set_decimals(name, n))
-            row.addWidget(QLabel(name))
-            row.addWidget(box)
-        row.addStretch(1)
-        return row
+            self.decimal_row.addWidget(QLabel(name))
+            self.decimal_row.addWidget(box)
+        self.decimal_row.addStretch(1)
 
     def set_decimals(self, name, n):
         decimals[name] = n
         self.settings.setValue("decimals", json.dumps(decimals))
         self.refresh()
+
+    def set_show_lines(self, on):
+        self.plot.show_lines = on
+        self.plot.update()
+        self.settings.setValue("show_lines", on)
 
     def set_show_values(self, on):
         self.plot.show_values = on
@@ -1367,22 +1569,31 @@ class MainWindow(QMainWindow):
 
     HISTORY_SIZE = 30
 
-    def note_state(self, sweep=None, ifbw=None, markers=None):
-        """Record the device's settings as the newest history entry."""
+    def note_state(self, sweep=None, ifbw=None, markers=None, viewer=None):
+        """Record the settings as the newest history entry: the device's range,
+        bandwidth and markers, and the viewer's own markers."""
         s = self.state
+        if viewer is not None and self.restoring is not None:
+            if s is None or (s["start"], s["stop"], s["points"]) != self.restoring:
+                viewer = None  # going back: these belong to the entry being restored
+            else:
+                self.restoring = None
         if s is None and sweep is None:
             return  # nothing to attach it to yet
         new_range = sweep is not None and (s is None or tuple(sweep) != (s["start"], s["stop"], s["points"]))
         if new_range:
             # A new range; the markers and bandwidth carry over until reported
             s = {"start": sweep[0], "stop": sweep[1], "points": sweep[2],
-                 "ifbw": s["ifbw"] if s else None, "markers": dict(s["markers"]) if s else {}}
+                 "ifbw": s["ifbw"] if s else None, "markers": dict(s["markers"]) if s else {},
+                 "viewer_markers": list(s.get("viewer_markers", [])) if s else []}
         else:
             s = dict(s)
         if ifbw is not None:
             s["ifbw"] = ifbw
         if markers is not None:
             s["markers"] = {str(n): f for n, f in markers.items()}
+        if viewer is not None:
+            s["viewer_markers"] = viewer
         if s == self.state:
             return
         self.state = s
@@ -1408,8 +1619,15 @@ class MainWindow(QMainWindow):
         text = f"{mhz(h['start'])}–{mhz(h['stop'])} MHz, {h['points']} points"
         if h.get("ifbw"):
             text += f", {h['ifbw']} Hz"
-        if h.get("markers"):
-            text += ", markers " + ", ".join(mhz(f) for _, f in sorted(h["markers"].items()))
+        table = [mhz(m["freq"]) for m in h.get("viewer_markers", [])]
+        device = [mhz(f) for _, f in sorted(h.get("markers", {}).items())]
+        if table and table == device:
+            text += ", markers " + ", ".join(table)
+        else:
+            if table:
+                text += ", markers " + ", ".join(table)
+            if device:
+                text += "; NanoVNA markers " + ", ".join(device)
         return text
 
     def update_back(self):
@@ -1437,6 +1655,10 @@ class MainWindow(QMainWindow):
             self.controls.pending = True
             self.controls.display(state["start"], state["stop"], state["points"])
             self.device.restore(state)
+            if state.get("viewer_markers"):
+                self.restoring = (state["start"], state["stop"], state["points"])
+                self.markers = self.load_markers(state["viewer_markers"])
+                self.rebuild_table()
             self.statusBar().showMessage("Back to " + self.describe(state), 5000)
 
     def set_paused(self, paused):
@@ -1445,14 +1667,28 @@ class MainWindow(QMainWindow):
 
     # -- Markers
 
+    @staticmethod
+    def load_markers(saved):
+        """Markers from settings: a list of frequencies (older) or of Marker fields."""
+        markers = []
+        for m in saved:
+            if isinstance(m, (int, float)):
+                markers.append(Marker(float(m)))
+            elif isinstance(m, dict) and "freq" in m:
+                markers.append(Marker(**{k: v for k, v in m.items() if k in Marker.__dataclass_fields__}))
+        for m in markers:  # drop references that no longer point anywhere
+            if m.ref is not None and not 0 <= m.ref < len(markers):
+                m.ref = None
+        return markers
+
     def marker_indices(self):
         if self.sweep is None:
             return []
         # A marker more than half a step outside the sweep is out of range
         freqs = self.sweep.freqs
         half = (freqs[-1] - freqs[0]) / (len(freqs) - 1) / 2 if len(freqs) > 1 else 0
-        return [nearest_index(freqs, f) if freqs[0] - half <= f <= freqs[-1] + half else None
-                for f in self.markers]
+        return [nearest_index(freqs, m.freq) if freqs[0] - half <= m.freq <= freqs[-1] + half else None
+                for m in self.markers]
 
     def selected_marker(self):
         rows = self.table.selectionModel().selectedRows()
@@ -1463,119 +1699,241 @@ class MainWindow(QMainWindow):
         if self.sweep:
             f = (self.sweep.freqs[0] + self.sweep.freqs[-1]) / 2
         else:
-            f = self.markers[sel] if sel >= 0 else 0
-        self.markers.append(f)
+            f = self.markers[sel].freq if sel >= 0 else 0
+        self.markers.append(Marker(f))
         self.rebuild_table()
         self.table.selectRow(len(self.markers) - 1)
         self.save_state()
 
     def remove_marker(self):
         sel = self.selected_marker()
-        if sel >= 0:
-            del self.markers[sel]
-            self.rebuild_table()
-            if self.markers:
-                self.table.selectRow(min(sel, len(self.markers) - 1))
-            self.save_state()
+        if sel < 0:
+            return
+        del self.markers[sel]
+        for m in self.markers:  # keep delta markers pointing at the same marker
+            if m.ref == sel:
+                m.ref = None
+            elif m.ref is not None and m.ref > sel:
+                m.ref -= 1
+        self.rebuild_table()
+        if self.markers:
+            self.table.selectRow(min(sel, len(self.markers) - 1))
+        self.save_state()
+
+    def move_marker(self, sel, f):
+        """Move a marker by hand; that stops it tracking a minimum or maximum."""
+        m = self.markers[sel]
+        m.freq = f
+        if m.track:
+            m.track, m.before_track = None, None
+            self.sync_marker_widgets()
+        self.refresh()
+
+    def select_marker(self, m):
+        if m < 0:
+            self.table.clearSelection()
+        else:
+            self.table.selectRow(m)
 
     def drag_marker(self, f):
         sel = self.selected_marker()
         if sel < 0:
-            self.add_marker()
-            sel = len(self.markers) - 1
-        self.markers[sel] = self.sweep.freqs[nearest_index(self.sweep.freqs, f)]
-        self.refresh()
+            return
+        self.move_marker(sel, self.sweep.freqs[nearest_index(self.sweep.freqs, f)])
 
     def step_marker(self, step):
         sel = self.selected_marker()
         if sel < 0 or self.sweep is None:
             return
-        i = nearest_index(self.sweep.freqs, self.markers[sel]) + step
+        i = nearest_index(self.sweep.freqs, self.markers[sel].freq) + step
         i = max(0, min(len(self.sweep.freqs) - 1, i))
-        self.markers[sel] = self.sweep.freqs[i]
-        self.refresh()
+        self.move_marker(sel, self.sweep.freqs[i])
 
     def marker_edited(self, item):
-        if self.updating or item.column() != 1:
+        if self.updating or item.column() != self.FREQ_COL:
             return
         try:
-            self.markers[item.row()] = parse_freq(item.text())
+            f = parse_freq(item.text())
         except ValueError:
             self.statusBar().showMessage(f"Not a frequency: {item.text()}", 4000)
+            self.refresh()
+            return
+        self.move_marker(item.row(), f)
+        self.save_state()
+
+    def set_marker_ref(self, row, ref):
+        self.markers[row].ref = ref
+        self.rebuild_table()  # the Δf column appears or goes
+        self.save_state()
+
+    def set_marker_track(self, row, choice):
+        """choice is 'min:<trace index>', 'max:<trace index>', 'stop' (stay on
+        what the search found) or None (go back to where it was before)."""
+        m = self.markers[row]
+        if choice in (None, "stop"):
+            if choice is None and m.track and m.before_track is not None:
+                m.freq = m.before_track
+            m.track, m.before_track = None, None
+        else:
+            mode, n = choice.split(":")
+            if not m.track:
+                m.before_track = m.freq
+            m.track, m.track_trace = mode, int(n)
+        self.sync_marker_widgets()
         self.refresh()
         self.save_state()
 
+    def apply_tracking(self, values):
+        """Move tracking markers to the minimum or maximum of their trace."""
+        traces = self.traces.traces
+        for m in self.markers:
+            if not m.track:
+                continue
+            if not (0 <= m.track_trace < len(traces) and traces[m.track_trace].enabled):
+                m.track = None  # its trace went away or was hidden
+                continue
+            v = values[m.track_trace]
+            finite = [k for k, x in enumerate(v) if math.isfinite(x)]
+            if finite:
+                pick = min if m.track == "min" else max
+                m.freq = self.sweep.freqs[pick(finite, key=lambda k: v[k])]
+
     # -- Display
 
+    FREQ_COL, REF_COL, SEARCH_COL = 1, 2, 3
+
     def traces_changed(self):
+        self.rebuild_decimals()
         self.rebuild_table()
         self.save_state()
 
     def rebuild_table(self):
-        """Set up rows and columns: one row per marker, one column per visible trace."""
+        """One row per marker; columns for its frequency, what it is relative to,
+        any search, the frequency difference if any marker is a delta, then one
+        per visible trace."""
         self.updating = True
         sel = self.selected_marker()
-        visible = [(n, t) for n, t in enumerate(self.traces.traces) if t.enabled]
-        self.table.setColumnCount(2 + len(visible))
-        self.table.setHorizontalHeaderLabels(
-            ["Marker", "Frequency"] + [f"T{n + 1} {t.source} {t.fmt}" for n, t in visible])
-        for c, (_, t) in enumerate(visible, start=2):
+        traces = self.traces.traces
+        visible = [(n, t) for n, t in enumerate(traces) if t.enabled]
+        self.has_delta = any(m.ref is not None for m in self.markers)
+        self.first_value_col = 4 + self.has_delta
+        headers = ["Marker", "Frequency", "Relative to", "Search"] + (["Δf"] if self.has_delta else [])
+        headers += [f"T{n + 1} {t.source} {t.fmt}" for n, t in visible]
+        self.table.setColumnCount(len(headers))
+        self.table.setHorizontalHeaderLabels(headers)
+        for c in range(len(headers)):  # header items are reused: clear old trace colours
+            self.table.horizontalHeaderItem(c).setForeground(self.table.palette().text().color())
+        for c, (_, t) in enumerate(visible, start=self.first_value_col):
             self.table.horizontalHeaderItem(c).setForeground(QColor(t.colour).darker(200))
         self.table.setRowCount(len(self.markers))
-        for r in range(len(self.markers)):
+        self.ref_boxes, self.search_boxes = [], []
+        for r, m in enumerate(self.markers):
             for c in range(self.table.columnCount()):
                 item = QTableWidgetItem()
-                if c != 1:
+                if c != self.FREQ_COL:
                     item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
                 if c != 0:
                     item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                 self.table.setItem(r, c, item)
             self.table.item(r, 0).setText(f"M{r + 1}")
+
+            ref = QComboBox()
+            ref.setToolTip("Show this marker's readings as differences from another marker")
+            ref.addItem("—", None)
+            for k in range(len(self.markers)):
+                if k != r:
+                    ref.addItem(f"Δ from M{k + 1}", k)
+            ref.setCurrentIndex(max(0, ref.findData(m.ref)))
+            ref.activated.connect(lambda _, r=r, box=ref: self.set_marker_ref(r, box.currentData()))
+            self.table.setCellWidget(r, self.REF_COL, ref)
+            self.ref_boxes.append(ref)
+
+            search = QComboBox()
+            search.setToolTip("Keep this marker on the minimum or maximum of a trace, every sweep")
+            search.addItem("—", None)
+            search.setItemData(0, "No search; if one was running, go back to where the marker was",
+                               Qt.ItemDataRole.ToolTipRole)
+            search.addItem("Stop here", "stop")
+            search.setItemData(1, "End the search, leaving the marker where it found",
+                               Qt.ItemDataRole.ToolTipRole)
+            for n, t in visible:
+                for mode in ("min", "max"):
+                    search.addItem(f"{mode.capitalize()} of T{n + 1}", f"{mode}:{n}")
+            search.activated.connect(lambda _, r=r, box=search: self.set_marker_track(r, box.currentData()))
+            self.table.setCellWidget(r, self.SEARCH_COL, search)
+            self.search_boxes.append(search)
+        self.sync_marker_widgets()
         if 0 <= sel < len(self.markers):
             self.table.selectRow(sel)
         self.updating = False
         self.refresh()
 
+    def sync_marker_widgets(self):
+        for m, box in zip(self.markers, self.search_boxes):
+            box.setCurrentIndex(max(0, box.findData(f"{m.track}:{m.track_trace}" if m.track else None)))
+
     def refresh(self):
         traces = self.traces.traces
-        indices = self.marker_indices()
         values = [t.values(self.sweep) for t in traces] if self.sweep else []
+        if self.sweep:
+            tracking = [m.track for m in self.markers]
+            self.apply_tracking(values)
+            if [m.track for m in self.markers] != tracking:
+                self.sync_marker_widgets()
+        indices = self.marker_indices()
+        refs = [m.ref for m in self.markers]
 
         self.updating = True
-        for r, f in enumerate(self.markers):
-            item = self.table.item(r, 1)
+        step = 0
+        if self.sweep and len(self.sweep.freqs) > 1:
+            freqs = self.sweep.freqs
+            step = (freqs[-1] - freqs[0]) / (len(freqs) - 1)
+        for r, m in enumerate(self.markers):
+            item = self.table.item(r, self.FREQ_COL)
             if item is None:
                 continue
             i = indices[r] if self.sweep else None
+            ri = indices[m.ref] if self.sweep and m.ref is not None else None
             if i is not None:
-                freqs = self.sweep.freqs
-                step = (freqs[-1] - freqs[0]) / (len(freqs) - 1) if len(freqs) > 1 else 0
-                item.setText(fmt_measured(freqs[i], step))
+                item.setText(fmt_measured(self.sweep.freqs[i], step))
             else:
-                item.setText(fmt_freq(f))  # out of range: the frequency it was set to
+                item.setText(fmt_freq(m.freq))  # out of range: the frequency it was set to
             item.setForeground(QColor("gray") if self.sweep and i is None else
                                self.table.palette().text().color())
-            c = 2
+            if self.has_delta:
+                cell = self.table.item(r, self.first_value_col - 1)
+                if m.ref is None or i is None or ri is None:
+                    cell.setText("")
+                else:
+                    df = self.sweep.freqs[i] - self.sweep.freqs[ri]
+                    cell.setText(("+" if df >= 0 else "-") + fmt_measured(abs(df), step))
+            c = self.first_value_col
             for t, v in zip(traces, values or [None] * len(traces)):
                 if not t.enabled:
                     continue
                 cell = self.table.item(r, c)
                 if cell is not None:
-                    if i is not None and v:
+                    if i is None or not v:
+                        cell.setText("out of range" if self.sweep and c == self.first_value_col else "")
+                    elif m.ref is None:
                         cell.setText(format_value(t.fmt, v[i]))
+                    elif ri is None:
+                        cell.setText("Δ —")
                     else:
-                        cell.setText("out of range" if self.sweep and c == 2 else "")
+                        cell.setText("Δ " + format_value(t.fmt, difference(t.fmt, v[i], v[ri]), True))
                 c += 1
         self.updating = False
-        self.plot.set_data(self.sweep, traces, values, indices, self.selected_marker())
+        self.plot.set_data(self.sweep, traces, values, indices, self.selected_marker(), refs)
+        self.note_state(viewer=[asdict(m) for m in self.markers])
 
     def redraw(self):
         self.plot.set_data(self.sweep, self.traces.traces, self.plot.values,
-                           self.marker_indices(), self.selected_marker())
+                           self.marker_indices(), self.selected_marker(),
+                           [m.ref for m in self.markers])
 
     def save_state(self):
         self.settings.setValue("traces", json.dumps([asdict(t) for t in self.traces.traces]))
-        self.settings.setValue("markers", json.dumps(self.markers))
+        self.settings.setValue("markers", json.dumps([asdict(m) for m in self.markers]))
 
     def closeEvent(self, event):
         self.hide()  # a slow scan may take a while to finish; don't make the user wait

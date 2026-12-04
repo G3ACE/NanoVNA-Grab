@@ -29,11 +29,22 @@ On Linux, if you get "permission denied" on the port, add yourself to the
 
 Reads the raw sweep data and draws its own display, with a marker table that
 shows every marker on every trace. On first run it copies the traces and
-markers set up on the device. LOGMAG and SWR only so far; see
+markers set up on the device. Rectangular plots of LOGMAG, return loss, SWR, phase, group delay, R, X,
+|Z|, equivalent series L and C, linear magnitude, real and imaginary parts;
+Smith and polar charts are still to come; see
 [docs/viewer-spec.md](docs/viewer-spec.md) for what is planned.
 
-- Click or drag on the plot to move the selected marker; arrow keys step it.
+- Click a marker's flag (or near its line) to select it, then drag or use the
+  arrow keys to move it. Click outside the grid, or press Escape, to select
+  none. Add markers with Add marker.
 - Double-click a marker frequency to type one, e.g. `7.1M`.
+- In the marker table, "Relative to" makes a delta marker, showing its
+  readings as differences from another marker, and "Search" keeps a marker on
+  the minimum or maximum of a trace every sweep. Setting Search back to "—"
+  returns the marker to where it was; "Stop here" leaves it where the search
+  found. Moving it by hand also ends the search.
+- History saves the table's markers as well as the NanoVNA's own; the two are
+  separate sets, and the viewer only copies the device's on its first run.
 - Start, stop, centre and span take `7.1`, `7.1M`, `7100k` or `7100000 Hz`;
   press Enter to apply, Escape to cancel. A plain number below 100000 is MHz.
 - The Range slider: drag the middle handle to move the sweep, and either edge
