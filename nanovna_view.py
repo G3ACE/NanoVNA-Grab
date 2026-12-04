@@ -20,7 +20,9 @@ from PyQt6.QtCore import (
     QFileSystemWatcher, QPointF, QRectF, QSettings, QStandardPaths, Qt, QThread, QTimer,
     QUrl, pyqtSignal,
 )
-from PyQt6.QtGui import QColor, QDesktopServices, QFontDatabase, QPainter, QPen, QPolygonF
+from PyQt6.QtGui import (
+    QColor, QDesktopServices, QFontDatabase, QFontMetrics, QPainter, QPainterPath, QPen, QPolygonF,
+)
 from PyQt6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QColorDialog, QComboBox,
     QDoubleSpinBox, QGridLayout, QHBoxLayout, QLineEdit, QHeaderView, QLabel, QMainWindow, QPushButton,
@@ -100,6 +102,7 @@ class Format:
     sources: tuple     # S parameters it makes sense for
     title: str         # what it is, for tooltips
     series: object = None  # (data, freqs) -> list, for formats that need neighbours
+    chart: bool = False    # drawn on the Smith/polar chart; values are complex
 
 
 BOTH = ("S11", "S21")
@@ -120,13 +123,30 @@ FORMATS = {
     "LINEAR": Format(lambda g, f: abs(g), "", 0, 0.125, 0, 3, BOTH, "Linear magnitude"),
     "REAL": Format(lambda g, f: g.real, "", 0, 0.25, 4, 3, BOTH, "Real part"),
     "IMAG": Format(lambda g, f: g.imag, "", 0, 0.25, 4, 3, BOTH, "Imaginary part"),
+    "SMITH": Format(lambda g, f: g, "Ω", 0, 1, 0, 1, ("S11",),
+                    "Smith chart; readings are impedance R + jX", chart=True),
+    "POLAR": Format(lambda g, f: g, "", 0, 1, 0, 3, BOTH,
+                    "Polar chart; readings are magnitude and angle. /div sets the radius of "
+                    "the outer circle", chart=True),
 }
 
 # Decimal places shown for each format; the user can change these
 decimals = {name: f.decimals for name, f in FORMATS.items()}
 
 
+def r_jx(z, d, signed=False):
+    """'60.4 - j15.7 Ω' for an impedance."""
+    if math.isinf(z.real) or math.isinf(z.imag):
+        return "∞"
+    return f"{z.real:{'+' if signed else ''}.{d}f} {'+' if z.imag >= 0 else '-'} j{abs(z.imag):.{d}f} Ω"
+
+
 def format_value(fmt, v, signed=False):
+    if isinstance(v, complex):  # a Smith or polar chart point
+        d = decimals[fmt]
+        if fmt == "SMITH":
+            return r_jx(impedance(v), d)
+        return f"{abs(v):.{d}f} ∠ {math.degrees(cmath.phase(v)):.1f}°"
     if math.isnan(v):
         return "—"
     if math.isinf(v):
@@ -141,6 +161,24 @@ def difference(fmt, v, ref):
         return math.nan
     d = v - ref
     return (d + 180) % 360 - 180 if fmt == "PHASE" else d
+
+
+def delta_text(fmt, v, ref):
+    """A delta marker's reading: its value relative to the reference marker's."""
+    if isinstance(v, complex):
+        d = decimals[fmt]
+        if fmt == "SMITH":
+            z, zr = impedance(v), impedance(ref)
+            return "Δ " + r_jx(z - zr, d, signed=True) if math.isfinite(abs(z - zr)) else "Δ —"
+        if ref == 0:
+            return "Δ —"
+        r = v / ref  # polar: the ratio, as a magnitude and an angle
+        return f"Δ ×{abs(r):.{d}f} ∠ {math.degrees(cmath.phase(r)):+.1f}°"
+    return "Δ " + format_value(fmt, difference(fmt, v, ref), True)
+
+
+def is_chart(trace):
+    return FORMATS[trace.fmt].chart
 
 
 @dataclass
@@ -171,6 +209,10 @@ class Trace:
 
     def label(self):
         f = FORMATS[self.fmt]
+        if self.fmt == "SMITH":
+            return f"{self.source} SMITH"
+        if self.fmt == "POLAR":
+            return f"{self.source} POLAR {self.scale:g} full scale"
         return f"{self.source} {self.fmt} {self.scale:g}{f.unit}/"
 
 
@@ -440,12 +482,12 @@ class Plot(QWidget):
             p.drawText(area, Qt.AlignmentFlag.AlignCenter, "No data")
             return
 
-        visible = [(t, v) for t, v in zip(self.traces, self.values) if t.enabled]
+        visible = [(t, v) for t, v in zip(self.traces, self.values) if t.enabled and not is_chart(t)]
 
         # Legend across the top, two rows
         x, y = 4, 4
         for n, t in enumerate(self.traces):
-            if not t.enabled:
+            if not t.enabled or is_chart(t):
                 continue
             text = f"T{n + 1} {t.label()}"
             w = p.fontMetrics().horizontalAdvance(text) + 16
@@ -602,8 +644,7 @@ class Plot(QWidget):
                 r = self.refs[m] if m < len(self.refs) else None
                 ri = self.markers[r] if r is not None and r < len(self.markers) else None
                 if r is not None:  # a delta marker: show the difference
-                    text = ("Δ" + format_value(t.fmt, difference(t.fmt, values[i], values[ri]), True)
-                            if ri is not None else "Δ —")
+                    text = delta_text(t.fmt, values[i], values[ri]) if ri is not None else "Δ —"
                 else:
                     text = format_value(t.fmt, values[i])
                 points.append((t, text, x, yv))
@@ -678,6 +719,244 @@ class Plot(QWidget):
             super().keyPressEvent(event)
 
 
+class ChartPlot(QWidget):
+    """Smith and polar chart for traces in those formats. Both plot the
+    reflection (or transmission) coefficient on the unit circle; a polar
+    trace is scaled so its 'full scale' lands on the outer circle."""
+
+    marker_dragged = pyqtSignal(float)
+    marker_selected = pyqtSignal(int)
+
+    SMITH_R = (0.2, 0.5, 1, 2, 5)  # normalised resistance and reactance circles
+    SMITH_X = (0.2, 0.5, 1, 2, 5)
+
+    def __init__(self):
+        super().__init__()
+        self.sweep = None
+        self.traces, self.values, self.markers, self.refs = [], [], [], []
+        self.selected = -1
+        self.show_values = False
+        self.flag_hits = []
+        self.dragging = False
+        self.font_ = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
+        self.font_.setPointSize(9)
+        self.setMinimumSize(320, 320)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setToolTip("Click a marker's flag to select it; drag to move it along the trace.\n"
+                        "Click outside the chart, or press Escape, to select none.")
+
+    def set_data(self, sweep, traces, values, markers, selected, refs, show_values):
+        self.sweep, self.traces, self.values = sweep, traces, values
+        self.markers, self.selected, self.refs = markers, selected, refs
+        self.show_values = show_values
+        self.update()
+
+    def charted(self):
+        return [(n, t, v) for n, (t, v) in enumerate(zip(self.traces, self.values))
+                if t.enabled and is_chart(t)]
+
+    def frame(self):
+        """Centre and radius of the outer circle."""
+        line = QFontMetrics(self.font_).height()
+        top = 6 + 2 * line
+        r = max(20, min(self.width() - 2 * 44, self.height() - top - 30) / 2)
+        return QPointF(self.width() / 2, top + 6 + r), r
+
+    @staticmethod
+    def scale_of(t):
+        return 1 if t.fmt == "SMITH" else (t.scale or 1)
+
+    def to_xy(self, g, scale, c, r):
+        return QPointF(c.x() + r * g.real / scale, c.y() - r * g.imag / scale)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setFont(self.font_)
+        p.fillRect(self.rect(), Qt.GlobalColor.black)
+        fm = p.fontMetrics()
+        c, r = self.frame()
+        charted = self.charted()
+        smith = any(t.fmt == "SMITH" for _, t, _ in charted)
+        polar = [t for _, t, _ in charted if t.fmt == "POLAR"]
+
+        # Legend
+        x, y = 4, 4
+        for n, t, _ in charted:
+            text = f"T{n + 1} {t.label()}"
+            w = fm.horizontalAdvance(text) + 16
+            if x + w > self.width():
+                x, y = 4, y + fm.height()
+            p.setPen(QColor(t.colour))
+            p.drawText(QPointF(x, y + fm.ascent()), text)
+            x += w
+
+        # Grid
+        outer = QRectF(c.x() - r, c.y() - r, 2 * r, 2 * r)
+        grid = QPen(GRID, 1, Qt.PenStyle.DotLine)
+        p.setPen(grid)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        if smith:
+            clip = QPainterPath()
+            clip.addEllipse(outer)
+            p.save()
+            p.setClipPath(clip)
+            for rn in self.SMITH_R:  # constant resistance: centre rn/(1+rn), radius 1/(1+rn)
+                rad = r / (1 + rn)
+                p.drawEllipse(QPointF(c.x() + r * rn / (1 + rn), c.y()), rad, rad)
+            for xn in self.SMITH_X:  # constant reactance: centre (1, ±1/xn), radius 1/xn
+                rad = r / xn
+                for sign in (1, -1):
+                    p.drawEllipse(QPointF(c.x() + r, c.y() - sign * r / xn), rad, rad)
+            p.restore()
+            p.drawLine(QPointF(c.x() - r, c.y()), QPointF(c.x() + r, c.y()))
+            # Labels in ohms: resistance along the real axis, reactance round the edge
+            p.setPen(QColor(150, 150, 150))
+            for rn in self.SMITH_R:
+                gx = (rn - 1) / (rn + 1)
+                label = f"{rn * Z0:g}"
+                p.drawText(QPointF(c.x() + r * gx + 2, c.y() - 3), label)
+            for xn in self.SMITH_X:
+                for sign in (1, -1):
+                    g = (1j * sign * xn - 1) / (1j * sign * xn + 1)
+                    pt = QPointF(c.x() + r * g.real * 1.08, c.y() - r * g.imag * 1.08)
+                    label = f"{'+' if sign > 0 else '-'}j{xn * Z0:g}"
+                    w = fm.horizontalAdvance(label)
+                    p.drawText(QPointF(pt.x() - w / 2, pt.y() + fm.ascent() / 2), label)
+        if polar or not smith:
+            p.setPen(grid)
+            for k in (0.25, 0.5, 0.75):
+                p.drawEllipse(c, r * k, r * k)
+            for a in range(0, 180, 30):
+                rad = math.radians(a)
+                d = QPointF(r * math.cos(rad), -r * math.sin(rad))
+                p.drawLine(c - d, c + d)
+            if polar and not smith:
+                p.setPen(QColor(polar[0].colour))
+                for k in (0.25, 0.5, 0.75, 1):
+                    p.drawText(QPointF(c.x() + r * k + 2, c.y() - 3), f"{polar[0].scale * k:g}")
+        p.setPen(QPen(QColor(160, 160, 160), 1))
+        p.drawEllipse(outer)
+
+        if self.sweep is None or not charted:
+            p.setPen(Qt.GlobalColor.gray)
+            p.drawText(QRectF(self.rect()), Qt.AlignmentFlag.AlignCenter,
+                       "No data" if charted else "Choose SMITH or POLAR for a trace")
+            return
+
+        # Traces
+        for _, t, values in charted:
+            sc = self.scale_of(t)
+            p.setPen(QPen(QColor(t.colour), 1.5))
+            p.drawPolyline(QPolygonF([self.to_xy(g, sc, c, r) for g in values]))
+
+        # Marker flags, and their readings if asked for
+        self.flag_hits = []
+        readings = []
+        for _, t, values in charted:
+            sc = self.scale_of(t)
+            colour = QColor(t.colour)
+            for m, i in enumerate(self.markers):
+                if i is None:
+                    continue
+                pt = self.to_xy(values[i], sc, c, r)
+                box = QRectF(pt.x() - 6, pt.y() - 18, 12, 13)
+                self.flag_hits.append((box.adjusted(-2, -2, 2, 6), m))
+                p.setPen(QPen(Qt.GlobalColor.white if m == self.selected else colour, 1))
+                p.setBrush(Qt.GlobalColor.black)
+                p.drawRect(box)
+                p.drawLine(QPointF(pt.x(), box.bottom()), pt)
+                p.setPen(colour)
+                p.drawText(box, Qt.AlignmentFlag.AlignCenter, str(m + 1))
+                if self.show_values:
+                    ref = self.refs[m] if m < len(self.refs) else None
+                    ri = self.markers[ref] if ref is not None and ref < len(self.markers) else None
+                    if ref is None:
+                        text = format_value(t.fmt, values[i])
+                    else:
+                        text = delta_text(t.fmt, values[i], values[ri]) if ri is not None else "Δ —"
+                    readings.append((text, colour, box, pt))
+        if not readings:
+            return
+        # Place each reading beside its flag where it overlaps nothing placed so far:
+        # right, left, below, above, then the same a line further out
+        taken = [rect for rect, _ in self.flag_hits]
+        bounds = QRectF(self.rect())
+        h = fm.height()
+        for text, colour, box, pt in readings:
+            w = fm.horizontalAdvance(text) + 6
+            spots = []
+            for k in range(3):
+                spots += [QRectF(box.right() + 3, box.top() + k * h, w, h),
+                          QRectF(box.left() - 3 - w, box.top() + k * h, w, h),
+                          QRectF(pt.x() - w / 2, pt.y() + 3 + k * h, w, h),
+                          QRectF(pt.x() - w / 2, box.top() - (k + 1) * h - 1, w, h)]
+            inside = [q for q in spots if bounds.contains(q)] or spots
+            own = box.adjusted(-2, -2, 2, 6)
+            label = next((q for q in inside if not any(q.intersects(o) for o in taken if o != own)), inside[0])
+            taken.append(label)
+            p.fillRect(label, Qt.GlobalColor.black)
+            p.setPen(colour)
+            p.drawText(label, Qt.AlignmentFlag.AlignCenter, text)
+
+    def nearest_point(self, pos):
+        """(distance in pixels, sweep index) of the chart point nearest pos."""
+        c, r = self.frame()
+        best = (math.inf, None)
+        for _, t, values in self.charted():
+            sc = self.scale_of(t)
+            for i, g in enumerate(values):
+                q = self.to_xy(g, sc, c, r)
+                d = math.hypot(q.x() - pos.x(), q.y() - pos.y())
+                if d < best[0]:
+                    best = (d, i)
+        return best
+
+    def mousePressEvent(self, event):
+        self.dragging = False
+        if not self.sweep or event.button() != Qt.MouseButton.LeftButton:
+            return
+        pos = event.position()
+        c, r = self.frame()
+        if math.hypot(pos.x() - c.x(), pos.y() - c.y()) > r * 1.1:
+            self.marker_selected.emit(-1)  # outside the chart: select none
+            return
+        for rect, m in reversed(self.flag_hits):
+            if rect.contains(pos):
+                self.marker_selected.emit(m)
+                self.dragging = True
+                return
+        d, i = self.nearest_point(pos)
+        if i is None:
+            return
+        if 0 <= self.selected < len(self.markers):
+            self.dragging = True
+            self.marker_dragged.emit(self.sweep.freqs[i])
+            return
+        # None selected: pick a marker whose point is close
+        near = [(abs(mi - i), m) for m, mi in enumerate(self.markers) if mi is not None]
+        if near and d <= 15 and min(near)[0] <= 1:
+            self.marker_selected.emit(min(near)[1])
+            self.dragging = True
+
+    def mouseMoveEvent(self, event):
+        if self.dragging and event.buttons() & Qt.MouseButton.LeftButton and \
+                0 <= self.selected < len(self.markers):
+            d, i = self.nearest_point(event.position())
+            if i is not None:
+                self.marker_dragged.emit(self.sweep.freqs[i])
+
+    def mouseReleaseEvent(self, event):
+        self.dragging = False
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape:
+            self.marker_selected.emit(-1)
+        else:
+            super().keyPressEvent(event)
+
+
 def discard(widget):
     """Remove a widget now: deleteLater() alone leaves it on screen until the
     event loop gets round to it."""
@@ -747,6 +1026,12 @@ class TraceRow(QWidget):
                             f"{V_DIVS} the top. Moves the trace up or down.")
         allowed = FORMATS[t.fmt].sources
         self.source.setEnabled(len(allowed) > 1)
+        self.scale.setEnabled(t.fmt != "SMITH")
+        self.scale.setToolTip("Radius of the outer circle" if t.fmt == "POLAR" else "Units per division")
+        self.ref.setEnabled(not f.chart)
+        if f.chart:
+            self.axis.setChecked(False)
+            self.axis.setEnabled(False)
         self.colour.setStyleSheet(f"background: {t.colour}; border: 1px solid gray;")
 
     def format_changed(self, fmt):
@@ -830,11 +1115,15 @@ class TracePanel(QWidget):
 
     def limit_axes(self):
         """At most two traces can show a scale; give the first trace one if none do."""
-        if self.rows and not any(t.axis for t in self.traces):
-            self.rows[0].trace.axis = True
-            self.rows[0].axis.setChecked(True)
-        full = sum(t.axis for t in self.traces) >= 2
+        rect = [r for r in self.rows if not is_chart(r.trace)]
         for r in self.rows:
+            if is_chart(r.trace):
+                r.trace.axis = False
+        if rect and not any(r.trace.axis for r in rect):
+            rect[0].trace.axis = True
+            rect[0].axis.setChecked(True)
+        full = sum(r.trace.axis for r in rect) >= 2
+        for r in rect:
             r.axis.setEnabled(r.trace.axis or not full)
 
 
@@ -1380,6 +1669,14 @@ class MainWindow(QMainWindow):
         self.plot = Plot()
         self.plot.marker_dragged.connect(self.drag_marker)
         self.plot.marker_selected.connect(self.select_marker)
+        self.chart = ChartPlot()
+        self.chart.marker_dragged.connect(self.drag_marker)
+        self.chart.marker_selected.connect(self.select_marker)
+        self.plots = QSplitter(Qt.Orientation.Horizontal)
+        self.plots.addWidget(self.plot)
+        self.plots.addWidget(self.chart)
+        self.plots.setStretchFactor(0, 3)
+        self.plots.setStretchFactor(1, 2)
         self.plot.marker_step.connect(self.step_marker)
 
         self.traces = TracePanel()
@@ -1422,7 +1719,7 @@ class MainWindow(QMainWindow):
         top = QWidget()
         top_layout = QHBoxLayout(top)
         top_layout.setContentsMargins(0, 0, 0, 0)
-        top_layout.addWidget(self.plot, 1)
+        top_layout.addWidget(self.plots, 1)
         top_layout.addLayout(right)
 
         bottom = QWidget()
@@ -1466,8 +1763,9 @@ class MainWindow(QMainWindow):
             self.restoreGeometry(self.settings.value("geometry"))
         else:
             self.resize(1100, 750)
-        if self.settings.value("splitter"):
-            self.splitter.restoreState(self.settings.value("splitter"))
+        for key, splitter in (("splitter", self.splitter), ("plots", self.plots)):
+            if self.settings.value(key):
+                splitter.restoreState(self.settings.value(key))
         self.show_values.setChecked(self.settings.value("show_values", False, type=bool))
         self.show_lines.setChecked(self.settings.value("show_lines", False, type=bool))
         self.rebuild_table()
@@ -1563,6 +1861,8 @@ class MainWindow(QMainWindow):
     def set_show_values(self, on):
         self.plot.show_values = on
         self.plot.update()
+        self.chart.show_values = on
+        self.chart.update()
         self.settings.setValue("show_values", on)
 
     # -- History
@@ -1803,6 +2103,10 @@ class MainWindow(QMainWindow):
     FREQ_COL, REF_COL, SEARCH_COL = 1, 2, 3
 
     def traces_changed(self):
+        # The chart only when a trace uses it; the rectangular plot unless only charts are shown
+        enabled = [t for t in self.traces.traces if t.enabled]
+        self.chart.setVisible(any(is_chart(t) for t in enabled))
+        self.plot.setVisible(not enabled or any(not is_chart(t) for t in enabled))
         self.rebuild_decimals()
         self.rebuild_table()
         self.save_state()
@@ -1857,6 +2161,8 @@ class MainWindow(QMainWindow):
             search.setItemData(1, "End the search, leaving the marker where it found",
                                Qt.ItemDataRole.ToolTipRole)
             for n, t in visible:
+                if is_chart(t):
+                    continue  # no minimum or maximum on a chart
                 for mode in ("min", "max"):
                     search.addItem(f"{mode.capitalize()} of T{n + 1}", f"{mode}:{n}")
             search.activated.connect(lambda _, r=r, box=search: self.set_marker_track(r, box.currentData()))
@@ -1920,16 +2226,20 @@ class MainWindow(QMainWindow):
                     elif ri is None:
                         cell.setText("Δ —")
                     else:
-                        cell.setText("Δ " + format_value(t.fmt, difference(t.fmt, v[i], v[ri]), True))
+                        cell.setText(delta_text(t.fmt, v[i], v[ri]))
                 c += 1
         self.updating = False
         self.plot.set_data(self.sweep, traces, values, indices, self.selected_marker(), refs)
+        self.chart.set_data(self.sweep, traces, values, indices, self.selected_marker(), refs,
+                            self.plot.show_values)
         self.note_state(viewer=[asdict(m) for m in self.markers])
 
     def redraw(self):
+        refs = [m.ref for m in self.markers]
         self.plot.set_data(self.sweep, self.traces.traces, self.plot.values,
-                           self.marker_indices(), self.selected_marker(),
-                           [m.ref for m in self.markers])
+                           self.marker_indices(), self.selected_marker(), refs)
+        self.chart.set_data(self.sweep, self.traces.traces, self.plot.values,
+                            self.marker_indices(), self.selected_marker(), refs, self.plot.show_values)
 
     def save_state(self):
         self.settings.setValue("traces", json.dumps([asdict(t) for t in self.traces.traces]))
@@ -1940,6 +2250,7 @@ class MainWindow(QMainWindow):
         self.save_state()
         self.settings.setValue("geometry", self.saveGeometry())
         self.settings.setValue("splitter", self.splitter.saveState())
+        self.settings.setValue("plots", self.plots.saveState())
         self.device.stop()
         super().closeEvent(event)
 

@@ -31,7 +31,8 @@ Reads the raw sweep data and draws its own display, with a marker table that
 shows every marker on every trace. On first run it copies the traces and
 markers set up on the device. Rectangular plots of LOGMAG, return loss, SWR, phase, group delay, R, X,
 |Z|, equivalent series L and C, linear magnitude, real and imaginary parts;
-Smith and polar charts are still to come; see
+SMITH (S11, read as R + jX) and POLAR (magnitude and angle) traces appear
+on a chart beside the rectangular plot, which hides if only charts are shown; see
 [docs/viewer-spec.md](docs/viewer-spec.md) for what is planned.
 
 - Click a marker's flag (or near its line) to select it, then drag or use the
