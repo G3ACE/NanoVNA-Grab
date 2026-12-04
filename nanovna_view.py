@@ -17,7 +17,7 @@ import serial
 from pathlib import Path
 
 from PyQt6.QtCore import (
-    QFileSystemWatcher, QPointF, QRectF, QSettings, QStandardPaths, Qt, QThread, QTimer,
+    QEvent, QFileSystemWatcher, QObject, QPointF, QRectF, QSettings, QStandardPaths, Qt, QThread, QTimer,
     QUrl, pyqtSignal,
 )
 from PyQt6.QtGui import (
@@ -973,11 +973,16 @@ class TraceRow(QWidget):
     def __init__(self, trace):
         super().__init__()
         self.trace = trace
-        self.enabled = QCheckBox()
-        self.enabled.setChecked(trace.enabled)
+        # The colour swatch also shows and hides the trace: filled when shown
         self.colour = QPushButton()
+        self.colour.setCheckable(True)
+        self.colour.setChecked(trace.enabled)
         self.colour.setFixedSize(22, 22)
-        self.colour.setToolTip("Trace colour")
+        self.colour.setToolTip("Click to show or hide this trace; right-click to change its colour "
+                               "or remove it")
+        self.colour.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.colour.customContextMenuRequested.connect(
+            lambda pos: self.row_menu(self.colour.mapToGlobal(pos)))
         self.source = QComboBox()
         self.source.addItems(["S11", "S21"])
         self.fmt = QComboBox()
@@ -990,25 +995,24 @@ class TraceRow(QWidget):
         self.axis = QCheckBox("Axis")
         self.axis.setChecked(trace.axis)
         self.axis.setToolTip("Show this trace's scale beside the plot (two at most)")
-        remove = QToolButton(text="✕")
-        remove.setToolTip("Remove trace")
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         self.number = QLabel()
-        for w in (self.enabled, self.number, self.colour, self.source, self.fmt,
-                  QLabel("/div"), self.scale, QLabel("ref line"), self.ref, self.axis, remove):
+        for w in (self.colour, self.number, self.source, self.fmt,
+                  QLabel("/div"), self.scale, QLabel("ref line"), self.ref, self.axis):
             layout.addWidget(w)
 
         self.load()
-        self.enabled.toggled.connect(self.edit)
+        self.colour.toggled.connect(self.edit)
         self.source.currentTextChanged.connect(self.edit)
         self.fmt.currentTextChanged.connect(self.format_changed)
         self.scale.valueChanged.connect(self.edit)
         self.ref.valueChanged.connect(self.edit)
         self.axis.toggled.connect(self.edit)
-        self.colour.clicked.connect(self.pick_colour)
-        remove.clicked.connect(lambda: self.removed.emit(self))
+        # Right-click the swatch, or a plain part of the row, for colour and remove
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.customContextMenuRequested.connect(lambda pos: self.row_menu(self.mapToGlobal(pos)))
 
     def load(self):
         t = self.trace
@@ -1032,7 +1036,16 @@ class TraceRow(QWidget):
         if f.chart:
             self.axis.setChecked(False)
             self.axis.setEnabled(False)
-        self.colour.setStyleSheet(f"background: {t.colour}; border: 1px solid gray;")
+        self.paint_swatch()
+
+    def paint_swatch(self):
+        t = self.trace
+        if t.enabled:
+            style = f"background: {t.colour}; border: 1px solid gray;"
+        else:  # hidden: just an outline in its colour
+            style = f"background: transparent; border: 2px solid {t.colour};"
+        self.colour.setStyleSheet(f"QPushButton {{ {style} border-radius: 3px; }}")
+        self.number.setEnabled(t.enabled)
 
     def format_changed(self, fmt):
         f = FORMATS[fmt]
@@ -1044,12 +1057,24 @@ class TraceRow(QWidget):
 
     def edit(self):
         t = self.trace
-        t.enabled = self.enabled.isChecked()
+        t.enabled = self.colour.isChecked()
         t.source = self.source.currentText()
         t.scale = self.scale.value()
         t.ref_pos = self.ref.value()
         t.axis = self.axis.isChecked()
+        self.paint_swatch()
         self.changed.emit()
+
+    def row_menu(self, global_pos):
+        menu = QMenu(self)
+        menu.addAction("Colour…").triggered.connect(self.pick_colour)
+        shown = menu.addAction("Shown")
+        shown.setCheckable(True)
+        shown.setChecked(self.trace.enabled)
+        shown.toggled.connect(self.colour.setChecked)
+        menu.addSeparator()
+        menu.addAction("Remove trace").triggered.connect(lambda: self.removed.emit(self))
+        menu.exec(global_pos)
 
     def pick_colour(self):
         c = QColorDialog.getColor(QColor(self.trace.colour), self, "Trace colour")
@@ -1059,53 +1084,49 @@ class TraceRow(QWidget):
             self.changed.emit()
 
 
-class TracePanel(QWidget):
-    changed = pyqtSignal()
+class TracePanel(QObject):
+    """The list of traces, and a row of controls for each. The rows are
+    placed by the main window's grid, which may delete them when it is
+    rebuilt, so make_rows() makes a fresh set each time."""
+
+    changed = pyqtSignal()       # a trace's settings changed
+    rows_changed = pyqtSignal()  # a trace was added or removed
 
     def __init__(self):
         super().__init__()
+        self._traces = []
         self.rows = []
-        self.list = QVBoxLayout()
-        add = QPushButton("Add trace")
-        add.clicked.connect(self.add)
-        layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("<b>Traces</b>"))
-        layout.addLayout(self.list)
-        layout.addWidget(add, 0, Qt.AlignmentFlag.AlignLeft)
-        layout.addStretch(1)
 
     @property
     def traces(self):
-        return [r.trace for r in self.rows]
+        return list(self._traces)
 
     def set_traces(self, traces):
-        for r in self.rows:
-            discard(r)
-        self.rows = []
-        for t in traces:
-            self._append(t)
-        self.renumber()
+        self._traces = list(traces)
+        self.rows_changed.emit()
         self.changed.emit()
 
-    def _append(self, trace):
-        row = TraceRow(trace)
-        row.changed.connect(self.limit_axes)
-        row.changed.connect(self.changed)
-        row.removed.connect(self.remove)
-        self.rows.append(row)
-        self.list.addWidget(row)
+    def make_rows(self):
+        self.rows = []
+        for t in self._traces:
+            row = TraceRow(t)
+            row.changed.connect(self.limit_axes)
+            row.changed.connect(self.changed)
+            row.removed.connect(self.remove)
+            self.rows.append(row)
+        self.renumber()
+        return self.rows
 
     def add(self):
-        used = {t.colour for t in self.traces}
+        used = {t.colour for t in self._traces}
         colour = next((c for c in COLOURS if c not in used), COLOURS[0])
-        self._append(Trace(colour=colour))
-        self.renumber()
+        self._traces.append(Trace(colour=colour))
+        self.rows_changed.emit()
         self.changed.emit()
 
     def remove(self, row):
-        self.rows.remove(row)
-        discard(row)
-        self.renumber()
+        self._traces.remove(row.trace)
+        self.rows_changed.emit()
         self.changed.emit()
 
     def renumber(self):
@@ -1185,10 +1206,12 @@ class FreqEdit(QLineEdit):
         self.setMinimumWidth(130)
         self.editingFinished.connect(self.apply)
 
-    def set_value(self, hz):
+    def set_value(self, hz, text=None):
+        """Show hz, as `text` if given (for example to a sweep's resolution)."""
         self.value = hz
+        self.shown = text or fmt_freq(hz)
         if not self.isModified():  # don't overwrite what is being typed
-            self.setText(fmt_freq(hz))
+            self.setText(self.shown)
 
     def apply(self):
         if not self.isModified():
@@ -1206,7 +1229,7 @@ class FreqEdit(QLineEdit):
     def revert(self):
         self.setModified(False)
         if self.value is not None:
-            self.setText(fmt_freq(self.value))
+            self.setText(getattr(self, "shown", None) or fmt_freq(self.value))
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Escape:
@@ -1387,6 +1410,30 @@ class RangeSlider(QWidget):
         self.released.emit(self.start, self.stop)
 
 
+class MarkerFreqEdit(FreqEdit):
+    """A marker's frequency box in the grid: only as wide as its text, so the
+    marker's column is sized by whatever is widest in it."""
+
+    def __init__(self, tooltip):
+        super().__init__(tooltip)
+        self.setMinimumWidth(0)
+        self.textChanged.connect(self.updateGeometry)
+
+    def set_value(self, hz, text=None):
+        # In MHz without the unit, which the row's label gives; a plain number
+        # typed back in is read as MHz too
+        super().set_value(hz, (text or fmt_freq(hz)).removesuffix(" MHz"))
+
+    def sizeHint(self):
+        hint = super().sizeHint()
+        text = self.text() or "000.000"
+        hint.setWidth(self.fontMetrics().horizontalAdvance(text) + 14)  # frame and padding
+        return hint
+
+    def minimumSizeHint(self):
+        return self.sizeHint()
+
+
 class SweepControls(QWidget):
     """Start/stop, centre/span, points, IF bandwidth and band buttons."""
 
@@ -1451,6 +1498,7 @@ class SweepControls(QWidget):
             row.addWidget(w)
             row.addSpacing(8)
         row.addStretch(1)
+        self.top_row = row  # the main window adds Pause at the right-hand end
         grid.addLayout(row, 0, 0)
         bands = QHBoxLayout()
         bands.addWidget(QLabel("Bands"))
@@ -1649,8 +1697,8 @@ class MainWindow(QMainWindow):
         self.sweep = None
         self.updating = False
         self.has_delta = False       # marker table layout, set by rebuild_table
-        self.first_value_col = 4
-        self.ref_boxes, self.search_boxes = [], []
+        self.first_trace_row = 1
+        self.freq_edits = []
         self.sweep_times = []
         # Settings visited, oldest first, one per range; the last is the current one
         self.history = json.loads(self.settings.value("history", "[]"))
@@ -1681,66 +1729,68 @@ class MainWindow(QMainWindow):
 
         self.traces = TracePanel()
         self.traces.changed.connect(self.traces_changed)
+        # Queued: a row's own Remove button starts this, and the rebuild deletes the row
+        self.traces.rows_changed.connect(self.rebuild_table, Qt.ConnectionType.QueuedConnection)
 
         self.pause = QPushButton("Pause")
-        self.show_values = QCheckBox("Marker values on plot")
+        self.pause.setCheckable(True)
+        self.pause.setToolTip("Stop updating the display")
+        self.pause.toggled.connect(self.set_paused)
+        self.show_values = QCheckBox("Values on plot")
+        self.show_values.setToolTip("Show each marker's value beside its flag on the rectangular plot")
+        self.show_values.toggled.connect(self.set_show_values)
+        self.show_chart_values = QCheckBox("Values on Smith/polar")
+        self.show_chart_values.setToolTip("Show each marker's value beside its flag on the Smith or polar chart")
+        self.show_chart_values.toggled.connect(self.set_show_chart_values)
         self.show_lines = QCheckBox("Marker lines")
         self.show_lines.setToolTip("A line through every marker, with its frequency along the top; "
                                    "the selected marker's is bolder")
         self.show_lines.toggled.connect(self.set_show_lines)
-        self.show_values.setToolTip("Show each marker's value beside its flag")
-        self.show_values.toggled.connect(self.set_show_values)
-        self.pause.setCheckable(True)
-        self.pause.toggled.connect(self.set_paused)
 
-        self.table = QTableWidget(0, 2)
-        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        # One grid: a row per trace (its settings, then its reading at each
+        # marker), under a row of marker frequencies; a column per marker
+        self.table = QTableWidget(0, 1)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectColumns)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.verticalHeader().hide()
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        self.table.itemChanged.connect(self.marker_edited)
-        self.table.itemSelectionChanged.connect(self.redraw)
+        self.table.horizontalHeader().sectionClicked.connect(lambda c: self.select_marker(c - 1))
+        self.table.itemSelectionChanged.connect(self.selection_changed)
+        add_trace = QPushButton("Add trace")
+        add_trace.clicked.connect(self.traces.add)
         add = QPushButton("Add marker")
         add.clicked.connect(self.add_marker)
         remove = QPushButton("Remove marker")
-        remove.clicked.connect(self.remove_marker)
+        remove.setToolTip("Remove the selected marker")
+        remove.clicked.connect(lambda: self.remove_marker())
 
-        right = QVBoxLayout()
-        controls = QHBoxLayout()
-        controls.addWidget(self.pause)
-        controls.addWidget(self.show_values)
-        controls.addWidget(self.show_lines)
-        controls.addStretch(1)
-        right.addLayout(controls)
-        right.addWidget(self.traces, 1)
         self.decimal_row = QHBoxLayout()
-        right.addLayout(self.decimal_row)
         self.load_decimals()
-        top = QWidget()
-        top_layout = QHBoxLayout(top)
-        top_layout.setContentsMargins(0, 0, 0, 0)
-        top_layout.addWidget(self.plots, 1)
-        top_layout.addLayout(right)
-
+        title = QHBoxLayout()
+        title.addWidget(QLabel("<b>Traces and markers</b>"))
+        title.addWidget(add_trace)
+        title.addSpacing(12)
+        title.addWidget(add)
+        title.addWidget(remove)
+        title.addWidget(self.show_values)
+        title.addWidget(self.show_chart_values)
+        title.addWidget(self.show_lines)
+        title.addStretch(1)
+        title.addLayout(self.decimal_row)
         bottom = QWidget()
         bottom_layout = QVBoxLayout(bottom)
-        bottom_layout.setContentsMargins(0, 0, 0, 0)
-        buttons = QHBoxLayout()
-        buttons.addWidget(QLabel("<b>Markers</b>"))
-        buttons.addWidget(add)
-        buttons.addWidget(remove)
-        buttons.addStretch(1)
-        buttons.addWidget(QLabel("Double-click a frequency to type one, e.g. 7.1M"))
-        bottom_layout.addLayout(buttons)
+        bottom_layout.setContentsMargins(4, 0, 4, 0)
+        bottom_layout.addLayout(title)
         bottom_layout.addWidget(self.table)
 
         self.splitter = QSplitter(Qt.Orientation.Vertical)
-        self.splitter.addWidget(top)
+        self.splitter.addWidget(self.plots)
         self.splitter.addWidget(bottom)
         self.splitter.setStretchFactor(0, 3)
 
         self.controls = SweepControls()
         self.controls.message.connect(lambda m: self.statusBar().showMessage(m, 5000))
+        self.controls.top_row.addWidget(self.pause)
         central = QWidget()
         central_layout = QVBoxLayout(central)
         central_layout.setContentsMargins(0, 0, 0, 0)
@@ -1767,6 +1817,7 @@ class MainWindow(QMainWindow):
             if self.settings.value(key):
                 splitter.restoreState(self.settings.value(key))
         self.show_values.setChecked(self.settings.value("show_values", False, type=bool))
+        self.show_chart_values.setChecked(self.settings.value("show_chart_values", False, type=bool))
         self.show_lines.setChecked(self.settings.value("show_lines", False, type=bool))
         self.rebuild_table()
 
@@ -1861,9 +1912,12 @@ class MainWindow(QMainWindow):
     def set_show_values(self, on):
         self.plot.show_values = on
         self.plot.update()
+        self.settings.setValue("show_values", on)
+
+    def set_show_chart_values(self, on):
         self.chart.show_values = on
         self.chart.update()
-        self.settings.setValue("show_values", on)
+        self.settings.setValue("show_chart_values", on)
 
     # -- History
 
@@ -1991,8 +2045,19 @@ class MainWindow(QMainWindow):
                 for m in self.markers]
 
     def selected_marker(self):
-        rows = self.table.selectionModel().selectedRows()
-        return rows[0].row() if rows else -1
+        cols = self.table.selectionModel().selectedColumns()
+        return cols[0].column() - 1 if cols and cols[0].column() > 0 else -1
+
+    def select_marker(self, m):
+        if 0 <= m < len(self.markers):
+            self.table.selectColumn(m + 1)
+        else:
+            self.table.clearSelection()
+
+    def selection_changed(self):
+        if self.table.selectionModel().isColumnSelected(0):  # the trace settings column
+            self.table.clearSelection()
+        self.redraw()
 
     def add_marker(self):
         sel = self.selected_marker()
@@ -2002,12 +2067,13 @@ class MainWindow(QMainWindow):
             f = self.markers[sel].freq if sel >= 0 else 0
         self.markers.append(Marker(f))
         self.rebuild_table()
-        self.table.selectRow(len(self.markers) - 1)
+        self.select_marker(len(self.markers) - 1)
         self.save_state()
 
-    def remove_marker(self):
-        sel = self.selected_marker()
-        if sel < 0:
+    def remove_marker(self, sel=None):
+        if sel is None:
+            sel = self.selected_marker()
+        if not 0 <= sel < len(self.markers):
             return
         del self.markers[sel]
         for m in self.markers:  # keep delta markers pointing at the same marker
@@ -2017,7 +2083,7 @@ class MainWindow(QMainWindow):
                 m.ref -= 1
         self.rebuild_table()
         if self.markers:
-            self.table.selectRow(min(sel, len(self.markers) - 1))
+            self.select_marker(min(sel, len(self.markers) - 1))
         self.save_state()
 
     def move_marker(self, sel, f):
@@ -2026,14 +2092,7 @@ class MainWindow(QMainWindow):
         m.freq = f
         if m.track:
             m.track, m.before_track = None, None
-            self.sync_marker_widgets()
         self.refresh()
-
-    def select_marker(self, m):
-        if m < 0:
-            self.table.clearSelection()
-        else:
-            self.table.selectRow(m)
 
     def drag_marker(self, f):
         sel = self.selected_marker()
@@ -2049,21 +2108,13 @@ class MainWindow(QMainWindow):
         i = max(0, min(len(self.sweep.freqs) - 1, i))
         self.move_marker(sel, self.sweep.freqs[i])
 
-    def marker_edited(self, item):
-        if self.updating or item.column() != self.FREQ_COL:
-            return
-        try:
-            f = parse_freq(item.text())
-        except ValueError:
-            self.statusBar().showMessage(f"Not a frequency: {item.text()}", 4000)
-            self.refresh()
-            return
-        self.move_marker(item.row(), f)
+    def marker_typed(self, m, f):
+        self.move_marker(m, f)
         self.save_state()
 
     def set_marker_ref(self, row, ref):
         self.markers[row].ref = ref
-        self.rebuild_table()  # the Δf column appears or goes
+        self.rebuild_table()  # the Δf row appears or goes
         self.save_state()
 
     def set_marker_track(self, row, choice):
@@ -2079,9 +2130,36 @@ class MainWindow(QMainWindow):
             if not m.track:
                 m.before_track = m.freq
             m.track, m.track_trace = mode, int(n)
-        self.sync_marker_widgets()
         self.refresh()
         self.save_state()
+
+    def marker_menu(self, m, menu):
+        """Fill the ▾ menu of marker m: Relative to, Search and Remove."""
+        menu.clear()
+        marker = self.markers[m]
+        later = lambda f: lambda: QTimer.singleShot(0, f)  # after the menu has closed
+        rel = menu.addMenu("Relative to")
+        for k in [None] + [k for k in range(len(self.markers)) if k != m]:
+            act = rel.addAction("None" if k is None else f"M{k + 1}  (show differences from it)")
+            act.setCheckable(True)
+            act.setChecked(marker.ref == k)
+            act.triggered.connect(later(lambda k=k: self.set_marker_ref(m, k)))
+        search = menu.addMenu("Search")
+        choices = [("None (back to where it was)", None), ("Stop here", "stop")]
+        for n, t in enumerate(self.traces.traces):
+            if t.enabled and not is_chart(t):
+                choices += [(f"{mode.capitalize()} of T{n + 1} {t.fmt}", f"{mode}:{n}") for mode in ("min", "max")]
+        current = f"{marker.track}:{marker.track_trace}" if marker.track else None
+        for label, choice in choices:
+            act = search.addAction(label)
+            if choice != "stop":
+                act.setCheckable(True)
+                act.setChecked(choice == current)
+            else:
+                act.setEnabled(bool(marker.track))
+            act.triggered.connect(later(lambda choice=choice: self.set_marker_track(m, choice)))
+        menu.addSeparator()
+        menu.addAction("Remove marker").triggered.connect(later(lambda: self.remove_marker(m)))
 
     def apply_tracking(self, values):
         """Move tracking markers to the minimum or maximum of their trace."""
@@ -2089,8 +2167,9 @@ class MainWindow(QMainWindow):
         for m in self.markers:
             if not m.track:
                 continue
-            if not (0 <= m.track_trace < len(traces) and traces[m.track_trace].enabled):
-                m.track = None  # its trace went away or was hidden
+            if not (0 <= m.track_trace < len(traces) and traces[m.track_trace].enabled
+                    and not is_chart(traces[m.track_trace])):
+                m.track = None  # its trace went away, was hidden or became a chart
                 continue
             v = values[m.track_trace]
             finite = [k for k, x in enumerate(v) if math.isfinite(x)]
@@ -2100,92 +2179,102 @@ class MainWindow(QMainWindow):
 
     # -- Display
 
-    FREQ_COL, REF_COL, SEARCH_COL = 1, 2, 3
-
     def traces_changed(self):
         # The chart only when a trace uses it; the rectangular plot unless only charts are shown
         enabled = [t for t in self.traces.traces if t.enabled]
         self.chart.setVisible(any(is_chart(t) for t in enabled))
         self.plot.setVisible(not enabled or any(not is_chart(t) for t in enabled))
         self.rebuild_decimals()
-        self.rebuild_table()
+        self.refresh()
         self.save_state()
 
     def rebuild_table(self):
-        """One row per marker; columns for its frequency, what it is relative to,
-        any search, the frequency difference if any marker is a delta, then one
-        per visible trace."""
+        """Lay out the grid: column 0 holds each trace's settings, then one
+        column per marker. Row 0 is the markers' frequencies, then Δf if any
+        marker is a delta, then one row per trace with its readings."""
         self.updating = True
         sel = self.selected_marker()
-        traces = self.traces.traces
-        visible = [(n, t) for n, t in enumerate(traces) if t.enabled]
+        self.table.setRowCount(0)  # also deletes the old row and cell widgets
         self.has_delta = any(m.ref is not None for m in self.markers)
-        self.first_value_col = 4 + self.has_delta
-        headers = ["Marker", "Frequency", "Relative to", "Search"] + (["Δf"] if self.has_delta else [])
-        headers += [f"T{n + 1} {t.source} {t.fmt}" for n, t in visible]
-        self.table.setColumnCount(len(headers))
-        self.table.setHorizontalHeaderLabels(headers)
-        for c in range(len(headers)):  # header items are reused: clear old trace colours
-            self.table.horizontalHeaderItem(c).setForeground(self.table.palette().text().color())
-        for c, (_, t) in enumerate(visible, start=self.first_value_col):
-            self.table.horizontalHeaderItem(c).setForeground(QColor(t.colour).darker(200))
-        self.table.setRowCount(len(self.markers))
-        self.ref_boxes, self.search_boxes = [], []
-        for r, m in enumerate(self.markers):
-            for c in range(self.table.columnCount()):
+        self.first_trace_row = 1 + self.has_delta
+        rows = self.traces.make_rows()
+        self.table.setColumnCount(1 + len(self.markers))
+        self.table.setRowCount(self.first_trace_row + len(rows))
+        self.table.setHorizontalHeaderLabels(["Traces"] + [f"M{k + 1}" for k in range(len(self.markers))])
+        height = max([r.sizeHint().height() + 4 for r in rows] + [28])
+        self.table.verticalHeader().setDefaultSectionSize(height)
+
+        def label(row, text):
+            item = QTableWidgetItem(text)
+            item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            self.table.setItem(row, 0, item)
+        label(0, "Marker frequency (MHz)")
+        if self.has_delta:
+            label(1, "Δf from its reference")
+        for k, row in enumerate(rows):
+            self.table.setCellWidget(self.first_trace_row + k, 0, row)
+
+        self.freq_edits = []
+        for m in range(len(self.markers)):
+            cell = QWidget()
+            lay = QHBoxLayout(cell)
+            lay.setContentsMargins(2, 0, 2, 0)
+            lay.setSpacing(2)
+            edit = MarkerFreqEdit(f"Frequency of M{m + 1}")
+            edit.entered.connect(lambda f, m=m: self.marker_typed(m, f))
+            edit.invalid.connect(lambda msg: self.statusBar().showMessage(msg, 4000))
+            edit.installEventFilter(self)  # clicking into it selects the marker
+            menu_button = QToolButton(text="▾")
+            menu_button.setToolTip("Relative to, Search, Remove")
+            menu_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+            menu_button.setStyleSheet("QToolButton::menu-indicator { image: none; }")  # the ▾ is enough
+            menu = QMenu(menu_button)
+            menu.aboutToShow.connect(lambda m=m, menu=menu: self.marker_menu(m, menu))
+            menu_button.setMenu(menu)
+            lay.addWidget(edit, 1)
+            lay.addWidget(menu_button)
+            self.table.setCellWidget(0, m + 1, cell)
+            self.freq_edits.append(edit)
+            for r in range(1, self.table.rowCount()):
                 item = QTableWidgetItem()
-                if c != self.FREQ_COL:
-                    item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                if c != 0:
-                    item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-                self.table.setItem(r, c, item)
-            self.table.item(r, 0).setText(f"M{r + 1}")
-
-            ref = QComboBox()
-            ref.setToolTip("Show this marker's readings as differences from another marker")
-            ref.addItem("—", None)
-            for k in range(len(self.markers)):
-                if k != r:
-                    ref.addItem(f"Δ from M{k + 1}", k)
-            ref.setCurrentIndex(max(0, ref.findData(m.ref)))
-            ref.activated.connect(lambda _, r=r, box=ref: self.set_marker_ref(r, box.currentData()))
-            self.table.setCellWidget(r, self.REF_COL, ref)
-            self.ref_boxes.append(ref)
-
-            search = QComboBox()
-            search.setToolTip("Keep this marker on the minimum or maximum of a trace, every sweep")
-            search.addItem("—", None)
-            search.setItemData(0, "No search; if one was running, go back to where the marker was",
-                               Qt.ItemDataRole.ToolTipRole)
-            search.addItem("Stop here", "stop")
-            search.setItemData(1, "End the search, leaving the marker where it found",
-                               Qt.ItemDataRole.ToolTipRole)
-            for n, t in visible:
-                if is_chart(t):
-                    continue  # no minimum or maximum on a chart
-                for mode in ("min", "max"):
-                    search.addItem(f"{mode.capitalize()} of T{n + 1}", f"{mode}:{n}")
-            search.activated.connect(lambda _, r=r, box=search: self.set_marker_track(r, box.currentData()))
-            self.table.setCellWidget(r, self.SEARCH_COL, search)
-            self.search_boxes.append(search)
-        self.sync_marker_widgets()
+                item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                self.table.setItem(r, m + 1, item)
+        self.table.resizeColumnToContents(0)
+        # Tall enough to show every row (up to 8 traces; more scroll), so the
+        # splitter above cannot squeeze rows out of sight
+        shown = min(self.table.rowCount(), self.first_trace_row + 8)
+        frame = 2 * self.table.frameWidth()
+        scrollbar = self.table.horizontalScrollBar().sizeHint().height()
+        self.table.setMinimumHeight(self.table.horizontalHeader().height() + shown * height + frame + scrollbar)
         if 0 <= sel < len(self.markers):
-            self.table.selectRow(sel)
+            self.select_marker(sel)
         self.updating = False
         self.refresh()
 
-    def sync_marker_widgets(self):
-        for m, box in zip(self.markers, self.search_boxes):
-            box.setCurrentIndex(max(0, box.findData(f"{m.track}:{m.track_trace}" if m.track else None)))
+    MARKER_COLUMN_MAX = 220  # pixels; longer readings are cut short
+
+    def fit_marker_columns(self):
+        """Each marker column as wide as its widest content, up to a limit."""
+        header = self.table.horizontalHeader()
+        for c in range(1, self.table.columnCount()):
+            header.setSectionResizeMode(c, QHeaderView.ResizeMode.Fixed)
+            want = max(self.table.sizeHintForColumn(c), header.sectionSizeHint(c))
+            width = min(self.MARKER_COLUMN_MAX, want + 4)
+            if header.sectionSize(c) != width:
+                self.table.setColumnWidth(c, width)
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Type.FocusIn and obj in self.freq_edits:
+            self.select_marker(self.freq_edits.index(obj))
+        return super().eventFilter(obj, event)
 
     def refresh(self):
         traces = self.traces.traces
         values = [t.values(self.sweep) for t in traces] if self.sweep else []
         if self.sweep:
-            tracking = [m.track for m in self.markers]
             self.apply_tracking(values)
-            if [m.track for m in self.markers] != tracking:
-                self.sync_marker_widgets()
         indices = self.marker_indices()
         refs = [m.ref for m in self.markers]
 
@@ -2194,44 +2283,54 @@ class MainWindow(QMainWindow):
         if self.sweep and len(self.sweep.freqs) > 1:
             freqs = self.sweep.freqs
             step = (freqs[-1] - freqs[0]) / (len(freqs) - 1)
-        for r, m in enumerate(self.markers):
-            item = self.table.item(r, self.FREQ_COL)
-            if item is None:
+        for c, m in enumerate(self.markers):
+            header = self.table.horizontalHeaderItem(c + 1)
+            if header is None or c >= len(self.freq_edits):
                 continue
-            i = indices[r] if self.sweep else None
+            # Header: name, and what it is relative to or searching for
+            name = f"M{c + 1}"
+            if m.ref is not None:
+                name += f"  Δ M{m.ref + 1}"
+            if m.track:
+                name += f"  {m.track} T{m.track_trace + 1}"
+            header.setText(name)
+            i = indices[c] if self.sweep else None
             ri = indices[m.ref] if self.sweep and m.ref is not None else None
+            edit = self.freq_edits[c]
             if i is not None:
-                item.setText(fmt_measured(self.sweep.freqs[i], step))
+                edit.set_value(self.sweep.freqs[i], fmt_measured(self.sweep.freqs[i], step))
+                edit.setStyleSheet("")
             else:
-                item.setText(fmt_freq(m.freq))  # out of range: the frequency it was set to
-            item.setForeground(QColor("gray") if self.sweep and i is None else
-                               self.table.palette().text().color())
+                edit.set_value(m.freq)  # out of range: the frequency it was set to
+                edit.setStyleSheet("color: gray;" if self.sweep else "")
             if self.has_delta:
-                cell = self.table.item(r, self.first_value_col - 1)
+                cell = self.table.item(1, c + 1)
                 if m.ref is None or i is None or ri is None:
                     cell.setText("")
                 else:
                     df = self.sweep.freqs[i] - self.sweep.freqs[ri]
                     cell.setText(("+" if df >= 0 else "-") + fmt_measured(abs(df), step))
-            c = self.first_value_col
-            for t, v in zip(traces, values or [None] * len(traces)):
-                if not t.enabled:
+            for k, t in enumerate(traces):
+                cell = self.table.item(self.first_trace_row + k, c + 1)
+                if cell is None:
                     continue
-                cell = self.table.item(r, c)
-                if cell is not None:
-                    if i is None or not v:
-                        cell.setText("out of range" if self.sweep and c == self.first_value_col else "")
-                    elif m.ref is None:
-                        cell.setText(format_value(t.fmt, v[i]))
-                    elif ri is None:
-                        cell.setText("Δ —")
-                    else:
-                        cell.setText(delta_text(t.fmt, v[i], v[ri]))
-                c += 1
+                cell.setForeground(QColor(t.colour).darker(200))
+                v = values[k] if values else None
+                if not t.enabled or v is None:
+                    cell.setText("")
+                elif i is None:
+                    cell.setText("out of range")
+                elif m.ref is None:
+                    cell.setText(format_value(t.fmt, v[i]))
+                elif ri is None:
+                    cell.setText("Δ —")
+                else:
+                    cell.setText(delta_text(t.fmt, v[i], v[ri]))
+        self.fit_marker_columns()
         self.updating = False
         self.plot.set_data(self.sweep, traces, values, indices, self.selected_marker(), refs)
         self.chart.set_data(self.sweep, traces, values, indices, self.selected_marker(), refs,
-                            self.plot.show_values)
+                            self.chart.show_values)
         self.note_state(viewer=[asdict(m) for m in self.markers])
 
     def redraw(self):
@@ -2239,7 +2338,7 @@ class MainWindow(QMainWindow):
         self.plot.set_data(self.sweep, self.traces.traces, self.plot.values,
                            self.marker_indices(), self.selected_marker(), refs)
         self.chart.set_data(self.sweep, self.traces.traces, self.plot.values,
-                            self.marker_indices(), self.selected_marker(), refs, self.plot.show_values)
+                            self.marker_indices(), self.selected_marker(), refs, self.chart.show_values)
 
     def save_state(self):
         self.settings.setValue("traces", json.dumps([asdict(t) for t in self.traces.traces]))

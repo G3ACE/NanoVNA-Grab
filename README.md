@@ -27,8 +27,9 @@ On Linux, if you get "permission denied" on the port, add yourself to the
 
     python3 nanovna_view.py
 
-Reads the raw sweep data and draws its own display, with a marker table that
-shows every marker on every trace. On first run it copies the traces and
+Reads the raw sweep data and draws its own display. Below the charts, a grid
+has a row per trace (its settings, then its reading at every marker) and a
+column per marker. On first run it copies the traces and
 markers set up on the device. Rectangular plots of LOGMAG, return loss, SWR, phase, group delay, R, X,
 |Z|, equivalent series L and C, linear magnitude, real and imaginary parts;
 SMITH (S11, read as R + jX) and POLAR (magnitude and angle) traces appear
@@ -38,8 +39,12 @@ on a chart beside the rectangular plot, which hides if only charts are shown; se
 - Click a marker's flag (or near its line) to select it, then drag or use the
   arrow keys to move it. Click outside the grid, or press Escape, to select
   none. Add markers with Add marker.
-- Double-click a marker frequency to type one, e.g. `7.1M`.
-- In the marker table, "Relative to" makes a delta marker, showing its
+- Type a marker's frequency into its box at the top of its column (MHz, or
+  with a unit such as `7100k`). Its ▾ button holds Relative to, Search and
+  Remove marker.
+- Click a trace's colour swatch to show or hide it; right-click the swatch or
+  the row for its colour or to remove it.
+- "Relative to" makes a delta marker, showing its
   readings as differences from another marker, and "Search" keeps a marker on
   the minimum or maximum of a trace every sweep. Setting Search back to "—"
   returns the marker to where it was; "Stop here" leaves it where the search
