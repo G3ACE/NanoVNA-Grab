@@ -2,6 +2,7 @@
 """Live view and snapshot tool for the NanoVNA-H4 screen."""
 
 import argparse
+import os
 import queue
 import re
 import signal
@@ -10,29 +11,28 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-import serial
-from serial.tools import list_ports
 from PyQt6.QtCore import QPoint, QRect, QSettings, QStandardPaths, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QImage, QKeySequence, QPainter, QShortcut
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
     QMainWindow, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
 )
+import serial
 
-WIDTH, HEIGHT = 480, 320
-FRAME_BYTES = WIDTH * HEIGHT * 2
-USB_ID = (0x0483, 0x5740)  # STM32 virtual COM port used by the NanoVNA
-PROMPT = b"ch> "
+from nanovna import FRAME_BYTES, HEIGHT, WIDTH, NanoVNA, find_port
+
 # The NanoVNA cannot sweep while it is sending its screen. Back-to-back captures
 # stall the measurement, so leave it this long (seconds) between them.
 CAPTURE_GAP = 0.2
 
 
-def find_port():
-    for port in list_ports.comports():
-        if (port.vid, port.pid) == USB_ID:
-            return port.device
-    return None
+def to_qimage(data):
+    # Device sends big-endian RGB565; Qt wants host (little-endian) order
+    pixels = bytearray(FRAME_BYTES)
+    pixels[0::2] = data[1::2]
+    pixels[1::2] = data[0::2]
+    image = QImage(bytes(pixels), WIDTH, HEIGHT, WIDTH * 2, QImage.Format.Format_RGB16)
+    return image.convertToFormat(QImage.Format.Format_RGB32)
 
 
 class DeviceThread(QThread):
@@ -50,7 +50,9 @@ class DeviceThread(QThread):
 
     def stop(self):
         self.running = False
-        self.wait()
+        # A device that has stopped responding can hold the port's close for
+        # 30 s in the kernel; don't keep the window open for that
+        return self.wait(3000)
 
     def run(self):
         while self.running:
@@ -60,65 +62,28 @@ class DeviceThread(QThread):
                 self.msleep(1000)
                 continue
             try:
-                with serial.Serial(port, 115200, timeout=2, write_timeout=2) as ser:
-                    # Flush any half-typed command left in the device's shell
-                    ser.write(b"\r")
-                    time.sleep(0.2)
+                with NanoVNA(port) as vna:
                     self.status.emit(f"Connected to {port}")
-                    self.serve(ser)
+                    self.serve(vna)
             except (serial.SerialException, OSError) as e:
                 self.status.emit(f"{port}: {e}")
                 self.msleep(1000)
 
-    def serve(self, ser):
+    def serve(self, vna):
         while self.running:
             try:
                 x, y = self.taps.get_nowait()
             except queue.Empty:
                 pass
             else:
-                self.tap(ser, x, y)
+                vna.tap(x, y)
                 continue
 
             if self.paused:
                 self.msleep(50)
                 continue
-            self.frame.emit(self.capture(ser))
+            self.frame.emit(to_qimage(vna.capture()))
             time.sleep(CAPTURE_GAP)
-
-    def command(self, ser, line):
-        """Send a shell command and consume its echo."""
-        ser.reset_input_buffer()
-        ser.write(line + b"\r")
-        echo = line + b"\r\n"
-        if not ser.read_until(echo).endswith(echo):
-            raise serial.SerialException("no response from device")
-
-    def prompt(self, ser):
-        if not ser.read_until(PROMPT).endswith(PROMPT):
-            raise serial.SerialException("device did not return a prompt")
-
-    def capture(self, ser):
-        self.command(ser, b"capture")
-        data = ser.read(FRAME_BYTES)
-        if len(data) != FRAME_BYTES:
-            raise serial.SerialException(f"short frame ({len(data)} bytes)")
-        self.prompt(ser)
-
-        # Device sends big-endian RGB565; Qt wants host (little-endian) order
-        pixels = bytearray(FRAME_BYTES)
-        pixels[0::2] = data[1::2]
-        pixels[1::2] = data[0::2]
-        image = QImage(bytes(pixels), WIDTH, HEIGHT, WIDTH * 2, QImage.Format.Format_RGB16)
-        return image.convertToFormat(QImage.Format.Format_RGB32)
-
-    def tap(self, ser, x, y):
-        self.command(ser, f"touch {x} {y}".encode())
-        self.prompt(ser)
-        time.sleep(0.1)  # give the firmware time to register the press
-        self.command(ser, f"release {x} {y}".encode())
-        self.prompt(ser)
-        time.sleep(0.1)  # and to redraw before the next capture
 
 
 class ScreenView(QWidget):
@@ -311,7 +276,10 @@ def main():
     timer.timeout.connect(lambda: None)
     timer.start(200)
 
-    sys.exit(app.exec())
+    code = app.exec()
+    if window.device.isRunning():
+        os._exit(code)  # thread stuck on a hung device; Qt would abort on exit
+    sys.exit(code)
 
 
 if __name__ == "__main__":

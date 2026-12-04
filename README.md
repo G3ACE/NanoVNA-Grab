@@ -22,3 +22,17 @@ firmware with the `touch` and `release` commands. Tested with DiSlord 1.2.14.
 
 On Linux, if you get "permission denied" on the port, add yourself to the
 `dialout` group and log in again.
+
+## Viewer (work in progress)
+
+    python3 nanovna_view.py
+
+Reads the raw sweep data and draws its own display, with a marker table that
+shows every marker on every trace. On first run it copies the traces and
+markers set up on the device. LOGMAG and SWR only so far; see
+[docs/viewer-spec.md](docs/viewer-spec.md) for what is planned.
+
+- Click or drag on the plot to move the selected marker; arrow keys step it.
+- Double-click a marker frequency to type one, e.g. `7.1M`.
+
+Only one of the two apps can use the NanoVNA at a time.
