@@ -36,6 +36,10 @@ markers set up on the device. LOGMAG and SWR only so far; see
 - Double-click a marker frequency to type one, e.g. `7.1M`.
 - Start, stop, centre and span take `7.1`, `7.1M`, `7100k` or `7100000 Hz`;
   press Enter to apply, Escape to cancel. A plain number below 100000 is MHz.
+- The Range slider: drag the middle handle to move the sweep, and either edge
+  to widen or narrow it around its centre; the device follows as you drag.
+  Clicking the bar centres the sweep there. The boxes at its ends set the
+  bar's own range, which widens by itself if the sweep goes outside it.
 - Back returns to the previous settings (range, points, IF bandwidth and the
   NanoVNA's markers); History lists recent ones. Clicking the selected band
   again goes back to the range before it.

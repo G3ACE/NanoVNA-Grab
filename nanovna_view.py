@@ -97,10 +97,25 @@ class Trace:
 
 # ---- Frequencies ----------------------------------------------------------
 
+def group_decimals(s):
+    """'7.07415' -> '7.074 15': decimals in threes, as the device shows them."""
+    whole, _, frac = s.partition(".")
+    return whole + ("." + " ".join(frac[i:i + 3] for i in range(0, len(frac), 3)) if frac else "")
+
+
 def fmt_freq(hz):
-    """28000000 -> '28.000 000 MHz', as the device shows it."""
-    s = f"{hz / 1e6:.6f}"
-    return f"{s[:-3]} {s[-3:]} MHz"
+    """A frequency setting, exactly, without trailing zeros: 7100000 -> '7.1 MHz',
+    7074150 -> '7.074 15 MHz'."""
+    return group_decimals(f"{hz / 1e6:.6f}".rstrip("0").rstrip(".")) + " MHz"
+
+
+def fmt_measured(hz, step):
+    """A sweep point's frequency, to the resolution of the point spacing `step`
+    (Hz): 28 MHz on 10-210 MHz (2 MHz steps), 7.086 MHz on 40 m (2 kHz steps).
+    The device sets frequencies in 1 Hz steps, but readings are only as fine as
+    the spacing between points, and its reference is good to about 2 ppm anyway."""
+    d = 6 if step <= 0 else min(6, max(0, math.ceil(-math.log10(step / 1e6) - 1e-9)))
+    return group_decimals(f"{hz / 1e6:.{d}f}") + " MHz"
 
 
 def parse_freq(text):
@@ -154,9 +169,15 @@ class SweepThread(QThread):
 
     def run_requests(self, vna):
         """Run queued commands; returns True if there were any."""
-        ran = not self.requests.empty()
+        commands = []
         while not self.requests.empty():
-            command = self.requests.get()
+            commands.append(self.requests.get())
+        # While a slider is dragged, sweep changes pile up: only the newest matters
+        is_sweep = [isinstance(c, str) and c.startswith("sweep ") for c in commands]
+        newest = max((k for k, flag in enumerate(is_sweep) if flag), default=None)
+        commands = [c for k, c in enumerate(commands) if not is_sweep[k] or k == newest]
+        ran = bool(commands)
+        for command in commands:
             if callable(command):
                 command(vna)
                 continue
@@ -643,6 +664,12 @@ class TracePanel(QWidget):
 # ---- Sweep controls -----------------------------------------------------------
 
 POINTS = [11, 51, 101, 201, 401]
+# Frequencies the H4 on DiSlord 1.2.14 accepts (it is specified for 10 kHz to
+# 1.5 GHz). Outside these the firmware changes the value: a start or stop of 0
+# means "leave it unchanged", anything below 1.6 kHz becomes 1.6 kHz, anything
+# above 2 GHz becomes 2 GHz, and above 4.29 GHz the number wraps round.
+FREQ_MIN = 1_600
+FREQ_MAX = 2_000_000_000
 IF_BANDWIDTHS = [4000, 2000, 1000, 333, 100, 30, 10]  # Hz, as the H4 offers them
 
 # IARU Region 1 amateur bands. Written to bands.json on first use, where they can be edited.
@@ -681,7 +708,7 @@ def load_bands(path):
 class FreqEdit(QLineEdit):
     """A frequency box. Enter or leaving the box applies it; Escape cancels."""
 
-    entered = pyqtSignal(int)
+    entered = pyqtSignal(object)  # Hz; object, as a Qt int is 32 bits and 3 GHz overflows it
     invalid = pyqtSignal(str)
 
     def __init__(self, tooltip):
@@ -723,12 +750,185 @@ class FreqEdit(QLineEdit):
             super().keyPressEvent(event)
 
 
+def nice_step(x):
+    """The 1, 2 or 5 times a power of ten nearest above x."""
+    if x <= 0:
+        return 1
+    p = 10 ** math.floor(math.log10(x))
+    return next(m * p for m in (1, 2, 5, 10) if m * p >= x)
+
+
+class RangeSlider(QWidget):
+    """A bar with three handles: the middle one moves the sweep's centre, and
+    either edge, pulled away from the centre, widens the span on both sides."""
+
+    moved = pyqtSignal(object, object)     # start, stop: while dragging, a few times a second
+    released = pyqtSignal(object, object)  # start, stop: when the drag ends
+    drag_started = pyqtSignal()
+
+    MARGIN = 10   # pixels at each end, so the edge handles can reach the ends
+
+    def __init__(self):
+        super().__init__()
+        self.lo, self.hi = 0, 1             # the bar's range, Hz
+        self.start, self.stop = 0, 1        # the sweep, Hz
+        self.drag = None                    # "centre", "edge" or None
+        self.grab = 0                       # centre drag: pointer offset from the centre
+        self.sent = None
+        self.throttle = QTimer(self, interval=200)
+        self.throttle.timeout.connect(self.send_moved)
+        self.setMinimumHeight(40)
+        self.setMouseTracking(True)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setToolTip("Drag the middle handle to move the sweep; drag either edge to "
+                        "change its width.\nClick the bar to centre the sweep there.")
+
+    def set_range(self, lo, hi):
+        self.lo, self.hi = lo, max(hi, lo + 1)
+        self.update()
+
+    def set_sweep(self, start, stop):
+        if self.drag is None:  # don't fight the hand that is dragging
+            self.start, self.stop = start, stop
+            self.update()
+
+    # geometry
+    def track(self):
+        return QRectF(self.MARGIN, 4, self.width() - 2 * self.MARGIN, 12)
+
+    def x_of(self, f):
+        t = self.track()
+        return t.left() + t.width() * (f - self.lo) / (self.hi - self.lo)
+
+    def f_at(self, x):
+        t = self.track()
+        return self.lo + (x - t.left()) / t.width() * (self.hi - self.lo)
+
+    def step(self):
+        return nice_step((self.hi - self.lo) / 1000)
+
+    def snap(self, f):
+        st = self.step()
+        return round(f / st) * st
+
+    def handles(self):
+        """x of the left edge, centre and right edge handles. A narrow sweep
+        keeps its edge handles clear of the centre one, so they can be grabbed."""
+        x0, x1 = self.x_of(self.start), self.x_of(self.stop)
+        xc = (x0 + x1) / 2
+        return min(x0, xc - 11), xc, max(x1, xc + 11)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pal = self.palette()
+        t = self.track()
+        enabled = self.isEnabled()
+        p.setPen(QPen(pal.mid().color()))
+        p.setBrush(pal.base())
+        p.drawRoundedRect(t, 4, 4)
+
+        # Ticks and labels at round frequencies
+        font = p.font()
+        font.setPointSizeF(font.pointSizeF() * 0.8)
+        p.setFont(font)
+        fm = p.fontMetrics()
+        span = self.hi - self.lo
+        tick = nice_step(span / max(2, t.width() / 90))
+        f = math.ceil(self.lo / tick) * tick
+        p.setPen(pal.text().color() if enabled else pal.mid().color())
+        while f <= self.hi:
+            x = self.x_of(f)
+            p.drawLine(QPointF(x, t.bottom()), QPointF(x, t.bottom() + 3))
+            label = f"{f / 1e6:.6f}".rstrip("0").rstrip(".")
+            w = fm.horizontalAdvance(label)
+            p.drawText(QPointF(min(max(x - w / 2, 0), self.width() - w), t.bottom() + 4 + fm.ascent()), label)
+            f += tick
+        if not enabled:
+            return
+
+        # The sweep, and its three handles
+        x0, x1 = self.x_of(self.start), self.x_of(self.stop)
+        blue = QColor("#3d7edb")
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(61, 126, 219, 110))
+        p.drawRect(QRectF(x0, t.top(), max(1, x1 - x0), t.height()))
+        x0, xc, x1 = self.handles()
+        p.setPen(QPen(blue.darker(130), 1))
+        p.setBrush(blue)
+        for x in (x0, x1):
+            p.drawRoundedRect(QRectF(x - 3, t.top() - 3, 6, t.height() + 6), 2, 2)
+        p.setBrush(Qt.GlobalColor.white)
+        p.drawRoundedRect(QRectF(xc - 6, t.top() - 3, 12, t.height() + 6), 3, 3)
+
+    def hit(self, x):
+        x0, xc, x1 = self.handles()
+        if abs(x - xc) <= 6:
+            return "centre"
+        if min(abs(x - x0), abs(x - x1)) <= 7:
+            return "edge"
+        return "centre" if x0 < x < x1 else None
+
+    def mousePressEvent(self, event):
+        if not self.isEnabled() or event.button() != Qt.MouseButton.LeftButton:
+            return
+        x = event.position().x()
+        centre = (self.start + self.stop) / 2
+        self.drag = self.hit(x) or "centre"
+        if self.hit(x) is None:
+            self.grab = 0
+            self.move_centre(self.f_at(x))  # click on the bar: centre the sweep there
+        else:
+            self.grab = self.f_at(x) - centre
+        self.sent = None
+        self.drag_started.emit()
+        self.throttle.start()
+
+    def mouseMoveEvent(self, event):
+        x = event.position().x()
+        if self.drag is None:
+            hit = self.hit(x)
+            self.setCursor(Qt.CursorShape.SizeHorCursor if hit == "edge" else
+                           Qt.CursorShape.OpenHandCursor if hit == "centre" else
+                           Qt.CursorShape.ArrowCursor)
+            return
+        f = self.f_at(x)
+        if self.drag == "centre":
+            self.move_centre(f - self.grab)
+        else:
+            centre = (self.start + self.stop) / 2
+            room = min(centre - self.lo, self.hi - centre)
+            half = min(room, max(self.step(), self.snap(abs(f - centre))))
+            self.start, self.stop = round(centre - half), round(centre + half)
+        self.update()
+
+    def move_centre(self, c):
+        half = (self.stop - self.start) / 2
+        c = min(max(self.snap(c), self.lo + half), self.hi - half)
+        self.start, self.stop = round(c - half), round(c + half)
+        self.update()
+
+    def send_moved(self):
+        if (self.start, self.stop) != self.sent:
+            self.sent = (self.start, self.stop)
+            self.moved.emit(self.start, self.stop)
+
+    def mouseReleaseEvent(self, event):
+        if self.drag is None:
+            return
+        self.throttle.stop()
+        self.drag = None
+        self.released.emit(self.start, self.stop)
+
+
 class SweepControls(QWidget):
     """Start/stop, centre/span, points, IF bandwidth and band buttons."""
 
     command = pyqtSignal(str)  # device command to send
     message = pyqtSignal(str)
     back = pyqtSignal()
+    drag_started = pyqtSignal()
+    drag_finished = pyqtSignal()
 
     def __init__(self):
         super().__init__()
@@ -792,11 +992,61 @@ class SweepControls(QWidget):
         bands.addWidget(edit)
         bands.addStretch(1)
         grid.addLayout(bands, 1, 0)
+
+        # Slider bar, between inputs that set the bar's own range
+        settings = QSettings("NanoVNA-Grab", "NanoVNA-Viewer")
+        bar = json.loads(settings.value("bar_range", "null"))
+        self.bar_from = FreqEdit("Left end of the slider bar")
+        self.bar_to = FreqEdit("Right end of the slider bar")
+        for box in (self.bar_from, self.bar_to):
+            box.setMinimumWidth(110)
+            box.invalid.connect(self.message)
+        self.slider = RangeSlider()
+        if bar:
+            self.slider.set_range(max(FREQ_MIN, bar[0]), min(FREQ_MAX, bar[1]))
+        self.bar_from.entered.connect(lambda f: self.set_bar(f, self.slider.hi))
+        self.bar_to.entered.connect(lambda f: self.set_bar(self.slider.lo, f))
+        self.slider.moved.connect(self.set_range)
+        self.slider.released.connect(self.slider_released)
+        self.slider.drag_started.connect(self.drag_started)
+        slider_row = QHBoxLayout()
+        slider_row.addWidget(QLabel("Range"))
+        slider_row.addWidget(self.bar_from)
+        slider_row.addWidget(self.slider, 1)
+        slider_row.addWidget(self.bar_to)
+        grid.addLayout(slider_row, 2, 0)
+        self.bar_known = bool(bar)
+        self.show_bar()
+
         self.setEnabled(False)  # until the device reports its sweep
         self.reload_bands()
 
     def width_(self):
         return self.sweep[1] - self.sweep[0]
+
+    def set_bar(self, lo, hi, quiet=False):
+        """Set the slider bar's range, widened if needed to hold the sweep."""
+        if self.sweep:
+            lo, hi = min(lo, self.sweep[0]), max(hi, self.sweep[1])
+        lo, hi = max(FREQ_MIN, lo), min(FREQ_MAX, hi)
+        if hi <= lo:
+            if not quiet:
+                self.message.emit("The slider's right end must be above its left end")
+            self.show_bar()
+            return
+        self.slider.set_range(round(lo), round(hi))
+        self.bar_known = True
+        QSettings("NanoVNA-Grab", "NanoVNA-Viewer").setValue(
+            "bar_range", json.dumps([self.slider.lo, self.slider.hi]))
+        self.show_bar()
+
+    def show_bar(self):
+        self.bar_from.set_value(self.slider.lo)
+        self.bar_to.set_value(self.slider.hi)
+
+    def slider_released(self, start, stop):
+        self.set_range(start, stop)
+        self.drag_finished.emit()
 
     def centre_(self):
         return (self.sweep[0] + self.sweep[1]) / 2
@@ -804,19 +1054,25 @@ class SweepControls(QWidget):
     def start_entered(self, f):
         start, stop, _ = self.sweep
         if f >= stop:  # moving past the stop: keep the width, so 14 after 7-7.2 MHz works
-            stop = f + (stop - start)
+            stop = min(FREQ_MAX, f + (stop - start))
         self.set_range(f, stop)
 
     def stop_entered(self, f):
         start, stop, _ = self.sweep
         if f <= start:
-            start = max(0, f - (stop - start))
+            start = max(FREQ_MIN, f - (stop - start))
         self.set_range(start, f)
 
     def set_range(self, start, stop, points=None):
         start, stop = round(start), round(stop)
-        if start < 0:
-            self.message.emit("Start would be below 0 Hz")
+        if start < FREQ_MIN:
+            start = FREQ_MIN  # as low as the device goes
+            self.message.emit(f"Start limited to the lowest frequency, {fmt_freq(FREQ_MIN)}")
+        if stop > FREQ_MAX:
+            stop = FREQ_MAX
+            self.message.emit(f"Stop limited to the highest frequency, {fmt_freq(FREQ_MAX)}")
+        if stop < FREQ_MIN:
+            self.message.emit(f"Stop must be at least {fmt_freq(FREQ_MIN)}")
         elif start > stop:
             self.message.emit("Span cannot be negative")
         else:
@@ -851,6 +1107,14 @@ class SweepControls(QWidget):
             self.points.setCurrentText(str(points))
         for button, (_, a, b) in zip(self.band_buttons, self.bands):
             button.setChecked((a, b) == (start, stop))
+        # The slider bar keeps its range, widening only if the sweep leaves it;
+        # the first time, it starts at three times the sweep's width
+        if not self.bar_known:
+            width = max(stop - start, 1)
+            self.set_bar(start - width, stop + width, quiet=True)
+        elif start < self.slider.lo or stop > self.slider.hi:
+            self.set_bar(self.slider.lo, self.slider.hi, quiet=True)
+        self.slider.set_sweep(start, stop)
 
     def band_clicked(self, a, b):
         current = self.sweep[:2]
@@ -922,6 +1186,10 @@ class MainWindow(QMainWindow):
         # Settings visited, oldest first, one per range; the last is the current one
         self.history = json.loads(self.settings.value("history", "[]"))
         self.state = None
+        # While the slider is dragged (and briefly after), each new range
+        # replaces the drag's entry rather than adding one
+        self.hold_until = 0
+        self.drag_entry = None
 
         # Targets the markers were set to; each snaps to the nearest sweep point
         self.markers = json.loads(self.settings.value("markers", "[]"))
@@ -1024,6 +1292,8 @@ class MainWindow(QMainWindow):
         self.device.bandwidth.connect(lambda hz: self.note_state(ifbw=hz))
         self.device.device_markers.connect(lambda m: self.note_state(markers=m))
         self.controls.back.connect(lambda: self.go_to(len(self.history) - 2))
+        self.controls.drag_started.connect(self.hold_history)
+        self.controls.drag_finished.connect(lambda: setattr(self, "hold_until", time.monotonic() + 3))
         self.history_menu = QMenu(self)
         self.history_menu.aboutToShow.connect(self.fill_history_menu)
         self.controls.history_button.setMenu(self.history_menu)
@@ -1102,7 +1372,8 @@ class MainWindow(QMainWindow):
         s = self.state
         if s is None and sweep is None:
             return  # nothing to attach it to yet
-        if sweep is not None and (s is None or tuple(sweep) != (s["start"], s["stop"], s["points"])):
+        new_range = sweep is not None and (s is None or tuple(sweep) != (s["start"], s["stop"], s["points"]))
+        if new_range:
             # A new range; the markers and bandwidth carry over until reported
             s = {"start": sweep[0], "stop": sweep[1], "points": sweep[2],
                  "ifbw": s["ifbw"] if s else None, "markers": dict(s["markers"]) if s else {}}
@@ -1115,11 +1386,21 @@ class MainWindow(QMainWindow):
         if s == self.state:
             return
         self.state = s
+        holding = time.monotonic() < self.hold_until
+        was_drag = bool(self.history) and self.history[-1] is self.drag_entry
+        if holding and new_range and was_drag:
+            self.history.pop()  # superseded by where the drag has got to
         key = (s["start"], s["stop"], s["points"])
         self.history = [h for h in self.history if (h["start"], h["stop"], h["points"]) != key]
         self.history = (self.history + [s])[-self.HISTORY_SIZE:]
+        if holding and (new_range or was_drag):
+            self.drag_entry = s
         self.settings.setValue("history", json.dumps(self.history))
         self.update_back()
+
+    def hold_history(self):
+        self.hold_until = math.inf
+        self.drag_entry = None
 
     @staticmethod
     def describe(h):
@@ -1266,7 +1547,12 @@ class MainWindow(QMainWindow):
             if item is None:
                 continue
             i = indices[r] if self.sweep else None
-            item.setText(fmt_freq(self.sweep.freqs[i]) if i is not None else fmt_freq(f))
+            if i is not None:
+                freqs = self.sweep.freqs
+                step = (freqs[-1] - freqs[0]) / (len(freqs) - 1) if len(freqs) > 1 else 0
+                item.setText(fmt_measured(freqs[i], step))
+            else:
+                item.setText(fmt_freq(f))  # out of range: the frequency it was set to
             item.setForeground(QColor("gray") if self.sweep and i is None else
                                self.table.palette().text().color())
             c = 2
