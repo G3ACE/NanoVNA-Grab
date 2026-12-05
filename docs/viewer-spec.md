@@ -34,28 +34,44 @@ refuses a port another program has open and locks it against new ones.
 ## Window
 
 ```
-+----------------------------------------------------------------------------+
-| ◀Back History  Start Stop Centre Span  Points  IF bw   [label][Snapshot▾] Pause |
-| Bands 160m … 70cm  Edit…                    Average [1]  Calibration Recall▾ Save▾ |
-| Range [from] |----[====◆====]--------| [to]                                 |
-+---------------------------------------------+------------------------------+
-|  Rectangular plot                           |  Smith / polar chart         |
-|  (hidden if only chart traces are shown)    |  (shown when a trace uses it)|
-+---------------------------------------------+------------------------------+
-| Traces and markers  [Add trace] [Add marker] [Remove marker]  ☐ ☐ ☐        |
-| Trace Source Format /div  Ref line Axis Decimals |  M1     |  M2   |  M3 Δ M1 |
-|                      Marker frequency (MHz)      | 7.10 ▾  | 7.40 ▾| 6.80 ▾   |
-|                      Δf from its reference       |         |       | -0.30 MHz|
-| ■ T1  S11  SWR     0.5   0.0   ☑    2            |  1.20   |  5.13 |  Δ +4.23 |
-| ■ T2  S11  SMITH   …     …     ☐    1            | 60+j0 Ω | …     |  …       |
-+----------------------------------------------------------------------------+
-| status messages                     101 points · 4.4 sweeps/s · Connected    |
-+----------------------------------------------------------------------------+
++--------------------------------------------------------------------------+
+| File  Sweep  Device  Help                                                |
+| ◀Back  Start Stop Centre Span  Points  IF bandwidth                Pause |
+| Bands 160m 80m … 2m 70cm                                     Average [1] |
+| Range [from] |-------[====◆====]----------| [to]                         |
++-------------------------------------------+------------------------------+
+|  Rectangular plot                         |  Smith / polar chart         |
+|  (hidden if only chart traces are shown)  |  (shown when a trace uses it)|
++-------------------------------------------+------------------------------+
+| Traces and markers [Add trace] [Add marker] [Remove marker]              |
+|   ☐ Plot values ☐ Chart values ☐ Marker lines   [snapshot label][Snapshot]|
+| Trace Source Format /div Ref line Axis Decimals | M1     | M2    | M3 Δ M1 |
+|                     Marker frequency (MHz)      | 7.10 ▾ | 7.40 ▾| 6.80 ▾  |
+|                     Δf from its reference       |        |       | -0.30 MHz|
+| ■ T1  S11  SWR    0.5   0.0   ☑    2            |  1.20  |  5.13 | Δ +4.23 |
+| ■ T2  S11  SMITH  …     …     ☐    1            | 60+j0 Ω| …     | …       |
++--------------------------------------------------------------------------+
+| status messages                    101 points · 4.4 sweeps/s · Connected |
++--------------------------------------------------------------------------+
 ```
 
-The three tick boxes are values on the plot, values on the Smith/polar chart,
-and marker lines. Window layout, the plot/chart split and all settings are
-kept between runs with `QSettings`.
+The traces and markers row is one line in the window; it is split above only
+to fit. Window layout, the plot/chart split and all settings are kept between
+runs with `QSettings`. The narrowest the window can be is about 1130 px, set
+by the frequency row.
+
+Less used commands are in the menu bar:
+
+| Menu | Items |
+|---|---|
+| File | Snapshot (Ctrl+S), snapshot folder, include Touchstone .s2p, open the snapshot folder, copy the display (Ctrl+Shift+C), quit (Ctrl+Q) |
+| Sweep | Back (Alt+Left), History, Pause (Ctrl+P), edit the band list |
+| Device | Calibration: recall slot 0–6, save to slot 0–6 |
+| Help | Keyboard and mouse, About |
+
+The plot keeps one row for marker frequencies above its grid whether marker
+lines are on or not, so its height does not change when they are toggled;
+extra rows for crowded labels hang just inside the grid.
 
 ## Traces
 
@@ -102,10 +118,10 @@ reference value sits: 0 dB for LOGMAG, SWR 1, and so on.
 | Range slider | Middle handle moves the sweep; edges widen or narrow it around its centre; the device follows while dragging (5 updates/s, superseded ones dropped). Its own range is set by the boxes at its ends and widens if the sweep leaves it |
 | Points | 11, 51, 101, 201, 401 |
 | IF bandwidth | 4000 to 10 Hz |
-| Bands | IARU Region 1, 160 m to 70 cm, editable in `bands.json`; clicking the selected band goes back to the range before it |
-| Back / History | One entry per range (30 kept): range, points, IF bandwidth, the device's markers and the viewer's markers. A slider drag makes one entry |
+| Bands | IARU Region 1, 160 m to 70 cm, editable in `bands.json` (Sweep > Edit the band list); clicking the selected band goes back to the range before it |
+| Back, Sweep > History | One entry per range (30 kept): range, points, IF bandwidth, the device's markers and the viewer's markers. A slider drag makes one entry |
 | Average | 1–16 sweeps, vector average in the app; restarts when the sweep changes; repeated reads are skipped |
-| Calibration | Recall or save slots 0–6 on the device, each after a confirmation |
+| Device > Calibration | Recall or save slots 0–6 on the device, each after a confirmation |
 | Pause | Freezes the display; the device keeps sweeping |
 
 Sweeps are held to 1.6 kHz – 2 GHz, what the device accepts.
@@ -115,7 +131,8 @@ Sweeps are held to 1.6 kHz – 2 GHz, what the device accepts.
 Saves `<label>_YYYYMMDD_HHMMSS` in a chosen folder: `.png` (charts and grid),
 `.csv` (each marker's frequency and readings as numbers) and optionally `.s2p`
 (the whole sweep; S12 and S22 written as 0, as the NanoVNA does not measure
-them). The menu also copies the display to the clipboard.
+them). The File menu sets the folder and the .s2p option, and copies the
+display to the clipboard.
 
 ## Data flow
 
