@@ -144,9 +144,10 @@ def r_jx(z, d, signed=False):
     return f"{z.real:{'+' if signed else ''}.{d}f} {'+' if z.imag >= 0 else '-'} j{abs(z.imag):.{d}f} Ω"
 
 
-def format_value(fmt, v, signed=False):
+def format_value(fmt, v, signed=False, dp=None):
+    """v as text, to dp decimal places (the format's default if None)."""
+    d = decimals[fmt] if dp is None else dp
     if isinstance(v, complex):  # a Smith or polar chart point
-        d = decimals[fmt]
         if fmt == "SMITH":
             return r_jx(impedance(v), d)
         return f"{abs(v):.{d}f} ∠ {math.degrees(cmath.phase(v)):.1f}°"
@@ -155,7 +156,7 @@ def format_value(fmt, v, signed=False):
     if math.isinf(v):
         return "∞" if v > 0 else "-∞"
     unit = FORMATS[fmt].unit
-    return f"{v:{'+' if signed else ''}.{decimals[fmt]}f}" + (f" {unit}" if unit else "")
+    return f"{v:{'+' if signed else ''}.{d}f}" + (f" {unit}" if unit else "")
 
 
 def difference(fmt, v, ref):
@@ -166,10 +167,10 @@ def difference(fmt, v, ref):
     return (d + 180) % 360 - 180 if fmt == "PHASE" else d
 
 
-def delta_text(fmt, v, ref):
+def delta_text(fmt, v, ref, dp=None):
     """A delta marker's reading: its value relative to the reference marker's."""
     if isinstance(v, complex):
-        d = decimals[fmt]
+        d = decimals[fmt] if dp is None else dp
         if fmt == "SMITH":
             z, zr = impedance(v), impedance(ref)
             return "Δ " + r_jx(z - zr, d, signed=True) if math.isfinite(abs(z - zr)) else "Δ —"
@@ -177,7 +178,7 @@ def delta_text(fmt, v, ref):
             return "Δ —"
         r = v / ref  # polar: the ratio, as a magnitude and an angle
         return f"Δ ×{abs(r):.{d}f} ∠ {math.degrees(cmath.phase(r)):+.1f}°"
-    return "Δ " + format_value(fmt, difference(fmt, v, ref), True)
+    return "Δ " + format_value(fmt, difference(fmt, v, ref), True, dp)
 
 
 def is_chart(trace):
@@ -202,6 +203,10 @@ class Trace:
     enabled: bool = True
     colour: str = COLOURS[0]
     axis: bool = False   # show its scale on the left or right of the plot
+    decimals: int | None = None  # decimal places for its readings; None: the format's
+
+    def dp(self):
+        return decimals[self.fmt] if self.decimals is None else self.decimals
 
     def values(self, sweep):
         data = sweep.s11 if self.source == "S11" else sweep.s21
@@ -668,9 +673,9 @@ class Plot(QWidget):
                 r = self.refs[m] if m < len(self.refs) else None
                 ri = self.markers[r] if r is not None and r < len(self.markers) else None
                 if r is not None:  # a delta marker: show the difference
-                    text = delta_text(t.fmt, values[i], values[ri]) if ri is not None else "Δ —"
+                    text = delta_text(t.fmt, values[i], values[ri], t.dp()) if ri is not None else "Δ —"
                 else:
-                    text = format_value(t.fmt, values[i])
+                    text = format_value(t.fmt, values[i], dp=t.dp())
                 points.append((t, text, x, yv))
 
         # Labels stay within the grid, clear of the legend and frequency scale
@@ -897,9 +902,9 @@ class ChartPlot(QWidget):
                     ref = self.refs[m] if m < len(self.refs) else None
                     ri = self.markers[ref] if ref is not None and ref < len(self.markers) else None
                     if ref is None:
-                        text = format_value(t.fmt, values[i])
+                        text = format_value(t.fmt, values[i], dp=t.dp())
                     else:
-                        text = delta_text(t.fmt, values[i], values[ri]) if ri is not None else "Δ —"
+                        text = delta_text(t.fmt, values[i], values[ri], t.dp()) if ri is not None else "Δ —"
                     readings.append((text, colour, box, pt))
         if not readings:
             return
@@ -990,7 +995,10 @@ def discard(widget):
 
 # ---- Trace list -----------------------------------------------------------
 
-class TraceRow(QWidget):
+class TraceRow(QObject):
+    """A trace's controls, one widget per column of the main grid."""
+
+    HEADINGS = ["Trace", "Source", "Format", "/div", "Ref line", "Axis", "Decimals"]
     changed = pyqtSignal()
     removed = pyqtSignal(object)
 
@@ -1004,9 +1012,7 @@ class TraceRow(QWidget):
         self.colour.setFixedSize(22, 22)
         self.colour.setToolTip("Click to show or hide this trace; right-click to change its colour "
                                "or remove it")
-        self.colour.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.colour.customContextMenuRequested.connect(
-            lambda pos: self.row_menu(self.colour.mapToGlobal(pos)))
+        self.number = QLabel()
         self.source = QComboBox()
         self.source.addItems(["S11", "S21"])
         self.fmt = QComboBox()
@@ -1016,16 +1022,23 @@ class TraceRow(QWidget):
         self.scale = QDoubleSpinBox(decimals=3, minimum=0.001, maximum=1000)
         self.scale.setToolTip("Units per division")
         self.ref = QDoubleSpinBox(decimals=1, minimum=-20, maximum=20, singleStep=1)
-        self.axis = QCheckBox("Axis")
+        self.axis = QCheckBox()
         self.axis.setChecked(trace.axis)
         self.axis.setToolTip("Show this trace's scale beside the plot (two at most)")
+        self.places = QSpinBox(minimum=0, maximum=6)
+        self.places.setToolTip("Decimal places for this trace's readings")
 
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        self.number = QLabel()
-        for w in (self.colour, self.number, self.source, self.fmt,
-                  QLabel("/div"), self.scale, QLabel("ref line"), self.ref, self.axis):
-            layout.addWidget(w)
+        # The first cell: swatch and number. Right-click it for colour and remove
+        self.head = QWidget()
+        lay = QHBoxLayout(self.head)
+        lay.setContentsMargins(4, 0, 4, 0)
+        lay.addWidget(self.colour)
+        lay.addWidget(self.number)
+        for w in (self.head, self.colour):
+            w.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            w.customContextMenuRequested.connect(lambda pos, w=w: self.row_menu(w.mapToGlobal(pos)))
+        self.cells = [self.head, self.source, self.fmt, self.scale, self.ref,
+                      self.centred(self.axis), self.places]
 
         self.load()
         self.colour.toggled.connect(self.edit)
@@ -1034,9 +1047,18 @@ class TraceRow(QWidget):
         self.scale.valueChanged.connect(self.edit)
         self.ref.valueChanged.connect(self.edit)
         self.axis.toggled.connect(self.edit)
-        # Right-click the swatch, or a plain part of the row, for colour and remove
-        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.customContextMenuRequested.connect(lambda pos: self.row_menu(self.mapToGlobal(pos)))
+        self.places.valueChanged.connect(self.edit)
+
+    @staticmethod
+    def centred(widget):
+        box = QWidget()
+        lay = QHBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(widget, 0, Qt.AlignmentFlag.AlignCenter)
+        return box
+
+    def height(self):
+        return max(w.sizeHint().height() for w in self.cells)
 
     def load(self):
         t = self.trace
@@ -1044,7 +1066,7 @@ class TraceRow(QWidget):
             w.blockSignals(True)
             w.setCurrentText(v)
             w.blockSignals(False)
-        for w, v in ((self.scale, t.scale), (self.ref, t.ref_pos)):
+        for w, v in ((self.scale, t.scale), (self.ref, t.ref_pos), (self.places, t.dp())):
             w.blockSignals(True)
             w.setValue(v)
             w.blockSignals(False)
@@ -1074,6 +1096,7 @@ class TraceRow(QWidget):
     def format_changed(self, fmt):
         f = FORMATS[fmt]
         self.trace.fmt, self.trace.scale, self.trace.ref_pos = fmt, f.scale, f.ref_pos
+        self.trace.decimals = None  # the new format's default
         if self.trace.source not in f.sources:
             self.trace.source = f.sources[0]
         self.load()
@@ -1086,11 +1109,12 @@ class TraceRow(QWidget):
         t.scale = self.scale.value()
         t.ref_pos = self.ref.value()
         t.axis = self.axis.isChecked()
+        t.decimals = self.places.value()
         self.paint_swatch()
         self.changed.emit()
 
     def row_menu(self, global_pos):
-        menu = QMenu(self)
+        menu = QMenu(self.head)
         menu.addAction("Colour…").triggered.connect(self.pick_colour)
         shown = menu.addAction("Shown")
         shown.setCheckable(True)
@@ -1101,7 +1125,7 @@ class TraceRow(QWidget):
         menu.exec(global_pos)
 
     def pick_colour(self):
-        c = QColorDialog.getColor(QColor(self.trace.colour), self, "Trace colour")
+        c = QColorDialog.getColor(QColor(self.trace.colour), self.head, "Trace colour")
         if c.isValid():
             self.trace.colour = c.name()
             self.load()
@@ -1796,12 +1820,12 @@ class MainWindow(QMainWindow):
 
         # One grid: a row per trace (its settings, then its reading at each
         # marker), under a row of marker frequencies; a column per marker
-        self.table = QTableWidget(0, 1)
+        self.table = QTableWidget(0, self.TRACE_COLS)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectColumns)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.verticalHeader().hide()
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        self.table.horizontalHeader().sectionClicked.connect(lambda c: self.select_marker(c - 1))
+        self.table.horizontalHeader().sectionClicked.connect(lambda c: self.select_marker(c - self.TRACE_COLS))
         self.table.itemSelectionChanged.connect(self.selection_changed)
         add_trace = QPushButton("Add trace")
         add_trace.clicked.connect(self.traces.add)
@@ -1811,7 +1835,6 @@ class MainWindow(QMainWindow):
         remove.setToolTip("Remove the selected marker")
         remove.clicked.connect(lambda: self.remove_marker())
 
-        self.decimal_row = QHBoxLayout()
         self.load_decimals()
         title = QHBoxLayout()
         title.addWidget(QLabel("<b>Traces and markers</b>"))
@@ -1823,7 +1846,6 @@ class MainWindow(QMainWindow):
         title.addWidget(self.show_chart_values)
         title.addWidget(self.show_lines)
         title.addStretch(1)
-        title.addLayout(self.decimal_row)
         bottom = QWidget()
         bottom_layout = QVBoxLayout(bottom)
         bottom_layout.setContentsMargins(4, 0, 4, 0)
@@ -2110,28 +2132,6 @@ class MainWindow(QMainWindow):
             if isinstance(saved.get(name), int):
                 decimals[name] = saved[name]
 
-    def rebuild_decimals(self):
-        """Spin boxes for the decimal places of each format the traces use."""
-        while self.decimal_row.count():
-            w = self.decimal_row.takeAt(0).widget()
-            if w:
-                discard(w)
-        used = list(dict.fromkeys(t.fmt for t in self.traces.traces))
-        if used:
-            self.decimal_row.addWidget(QLabel("Decimal places:"))
-        for name in used:
-            box = QSpinBox(minimum=0, maximum=6, value=decimals[name])
-            box.setToolTip(f"Decimal places for {name} values in the table and on the plot")
-            box.valueChanged.connect(lambda n, name=name: self.set_decimals(name, n))
-            self.decimal_row.addWidget(QLabel(name))
-            self.decimal_row.addWidget(box)
-        self.decimal_row.addStretch(1)
-
-    def set_decimals(self, name, n):
-        decimals[name] = n
-        self.settings.setValue("decimals", json.dumps(decimals))
-        self.refresh()
-
     def set_show_lines(self, on):
         self.plot.show_lines = on
         self.plot.update()
@@ -2274,16 +2274,17 @@ class MainWindow(QMainWindow):
 
     def selected_marker(self):
         cols = self.table.selectionModel().selectedColumns()
-        return cols[0].column() - 1 if cols and cols[0].column() > 0 else -1
+        return cols[0].column() - self.TRACE_COLS if cols and cols[0].column() >= self.TRACE_COLS else -1
 
     def select_marker(self, m):
         if 0 <= m < len(self.markers):
-            self.table.selectColumn(m + 1)
+            self.table.selectColumn(m + self.TRACE_COLS)
         else:
             self.table.clearSelection()
 
     def selection_changed(self):
-        if self.table.selectionModel().isColumnSelected(0):  # the trace settings column
+        cols = self.table.selectionModel().selectedColumns()
+        if cols and cols[0].column() < self.TRACE_COLS:  # a trace settings column
             self.table.clearSelection()
         self.redraw()
 
@@ -2412,7 +2413,6 @@ class MainWindow(QMainWindow):
         enabled = [t for t in self.traces.traces if t.enabled]
         self.chart.setVisible(any(is_chart(t) for t in enabled))
         self.plot.setVisible(not enabled or any(not is_chart(t) for t in enabled))
-        self.rebuild_decimals()
         self.refresh()
         self.save_state()
 
@@ -2426,10 +2426,11 @@ class MainWindow(QMainWindow):
         self.has_delta = any(m.ref is not None for m in self.markers)
         self.first_trace_row = 1 + self.has_delta
         rows = self.traces.make_rows()
-        self.table.setColumnCount(1 + len(self.markers))
+        self.table.clearSpans()
+        self.table.setColumnCount(self.TRACE_COLS + len(self.markers))
         self.table.setRowCount(self.first_trace_row + len(rows))
-        self.table.setHorizontalHeaderLabels(["Traces"] + [f"M{k + 1}" for k in range(len(self.markers))])
-        height = max([r.sizeHint().height() + 4 for r in rows] + [28])
+        self.table.setHorizontalHeaderLabels(TraceRow.HEADINGS + [f"M{k + 1}" for k in range(len(self.markers))])
+        height = max([r.height() + 4 for r in rows] + [28])
         self.table.verticalHeader().setDefaultSectionSize(height)
 
         def label(row, text):
@@ -2437,11 +2438,13 @@ class MainWindow(QMainWindow):
             item.setFlags(Qt.ItemFlag.ItemIsEnabled)
             item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             self.table.setItem(row, 0, item)
+            self.table.setSpan(row, 0, 1, self.TRACE_COLS)  # across the trace settings columns
         label(0, "Marker frequency (MHz)")
         if self.has_delta:
             label(1, "Δf from its reference")
         for k, row in enumerate(rows):
-            self.table.setCellWidget(self.first_trace_row + k, 0, row)
+            for c, widget in enumerate(row.cells):
+                self.table.setCellWidget(self.first_trace_row + k, c, widget)
 
         self.freq_edits = []
         for m in range(len(self.markers)):
@@ -2462,14 +2465,16 @@ class MainWindow(QMainWindow):
             menu_button.setMenu(menu)
             lay.addWidget(edit, 1)
             lay.addWidget(menu_button)
-            self.table.setCellWidget(0, m + 1, cell)
+            self.table.setCellWidget(0, m + self.TRACE_COLS, cell)
             self.freq_edits.append(edit)
             for r in range(1, self.table.rowCount()):
                 item = QTableWidgetItem()
                 item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
                 item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-                self.table.setItem(r, m + 1, item)
-        self.table.resizeColumnToContents(0)
+                self.table.setItem(r, m + self.TRACE_COLS, item)
+        header = self.table.horizontalHeader()
+        for c in range(self.TRACE_COLS):
+            header.setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
         # Tall enough to show every row (up to 8 traces; more scroll), so the
         # splitter above cannot squeeze rows out of sight
         shown = min(self.table.rowCount(), self.first_trace_row + 8)
@@ -2481,12 +2486,13 @@ class MainWindow(QMainWindow):
         self.updating = False
         self.refresh()
 
+    TRACE_COLS = len(TraceRow.HEADINGS)  # trace settings come first, then a column per marker
     MARKER_COLUMN_MAX = 220  # pixels; longer readings are cut short
 
     def fit_marker_columns(self):
         """Each marker column as wide as its widest content, up to a limit."""
         header = self.table.horizontalHeader()
-        for c in range(1, self.table.columnCount()):
+        for c in range(self.TRACE_COLS, self.table.columnCount()):
             header.setSectionResizeMode(c, QHeaderView.ResizeMode.Fixed)
             want = max(self.table.sizeHintForColumn(c), header.sectionSizeHint(c))
             width = min(self.MARKER_COLUMN_MAX, want + 4)
@@ -2512,7 +2518,7 @@ class MainWindow(QMainWindow):
             freqs = self.sweep.freqs
             step = (freqs[-1] - freqs[0]) / (len(freqs) - 1)
         for c, m in enumerate(self.markers):
-            header = self.table.horizontalHeaderItem(c + 1)
+            header = self.table.horizontalHeaderItem(c + self.TRACE_COLS)
             if header is None or c >= len(self.freq_edits):
                 continue
             # Header: name, and what it is relative to or searching for
@@ -2532,14 +2538,14 @@ class MainWindow(QMainWindow):
                 edit.set_value(m.freq)  # out of range: the frequency it was set to
                 edit.setStyleSheet("color: gray;" if self.sweep else "")
             if self.has_delta:
-                cell = self.table.item(1, c + 1)
+                cell = self.table.item(1, c + self.TRACE_COLS)
                 if m.ref is None or i is None or ri is None:
                     cell.setText("")
                 else:
                     df = self.sweep.freqs[i] - self.sweep.freqs[ri]
                     cell.setText(("+" if df >= 0 else "-") + fmt_measured(abs(df), step))
             for k, t in enumerate(traces):
-                cell = self.table.item(self.first_trace_row + k, c + 1)
+                cell = self.table.item(self.first_trace_row + k, c + self.TRACE_COLS)
                 if cell is None:
                     continue
                 cell.setForeground(QColor(t.colour).darker(200))
@@ -2549,11 +2555,11 @@ class MainWindow(QMainWindow):
                 elif i is None:
                     cell.setText("out of range")
                 elif m.ref is None:
-                    cell.setText(format_value(t.fmt, v[i]))
+                    cell.setText(format_value(t.fmt, v[i], dp=t.dp()))
                 elif ri is None:
                     cell.setText("Δ —")
                 else:
-                    cell.setText(delta_text(t.fmt, v[i], v[ri]))
+                    cell.setText(delta_text(t.fmt, v[i], v[ri], t.dp()))
         self.fit_marker_columns()
         self.updating = False
         self.plot.set_data(self.sweep, traces, values, indices, self.selected_marker(), refs)
