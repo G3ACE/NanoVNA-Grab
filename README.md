@@ -80,10 +80,10 @@ traces and markers set up on the NanoVNA.
   to widen or narrow it around its centre; the NanoVNA follows as you drag.
   The boxes at its ends set the slider's own range.
 - Band buttons set the sweep to a band; clicking the selected one again goes
-  back. Edit... opens the list (`~/.config/NanoVNA-Grab/bands.json`), and
-  changes appear when it is saved.
-- Back returns to the previous settings (range, points, IF bandwidth and both
-  sets of markers); History lists recent ones.
+  back. Sweep > Edit the band list opens the list
+  (`~/.config/NanoVNA-Grab/bands.json`), and changes appear when it is saved.
+- Back (Alt+Left) returns to the previous settings (range, points, IF bandwidth
+  and both sets of markers); Sweep > History lists recent ones.
 - Narrow IF bandwidths are slow: one 101-point sweep takes about 0.2 s at
   4000 Hz, 2.3 s at 100 Hz and 20 s at 10 Hz. Average smooths readings over
   1 to 16 sweeps.
@@ -91,11 +91,14 @@ traces and markers set up on the NanoVNA.
 ### Saving and calibration
 
 - Snapshot (Ctrl+S) saves `<label>_YYYYMMDD_HHMMSS` as .png (charts and grid),
-  .csv (marker readings as numbers) and, if ticked in its menu, .s2p (the whole
-  sweep; S12 and S22 are written as 0, as the NanoVNA does not measure them).
-  Its menu also sets the folder and copies the display to the clipboard.
-- Calibration Recall and Save load or store the NanoVNA's slots 0 to 6, after
+  .csv (marker readings as numbers) and, if ticked in the File menu, .s2p (the
+  whole sweep; S12 and S22 are written as 0, as the NanoVNA does not measure
+  them). The File menu also sets the folder and copies the display to the
+  clipboard (Ctrl+Shift+C).
+- Device > Calibration recalls or saves the NanoVNA's slots 0 to 6, after
   asking.
+- Pause (Ctrl+P) freezes the display; Help > Keyboard and mouse lists the
+  shortcuts.
 
 ### Good to know
 

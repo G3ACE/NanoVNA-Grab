@@ -22,7 +22,7 @@ from PyQt6.QtCore import (
     QUrl, pyqtSignal,
 )
 from PyQt6.QtGui import (
-    QColor, QDesktopServices, QFontDatabase, QFontMetrics, QKeySequence, QPainter, QPainterPath, QPen,
+    QColor, QDesktopServices, QFont, QFontDatabase, QFontMetrics, QKeySequence, QPainter, QPainterPath, QPen,
     QPolygonF, QShortcut,
 )
 from PyQt6.QtWidgets import (
@@ -469,11 +469,61 @@ class Plot(QWidget):
         self.refs = refs or [None] * len(markers)  # per marker: index of its reference
         self.update()
 
+    LABEL_ROWS = 3  # rows of marker frequencies above the grid, at most
+
     def area(self):
-        line = self.fontMetrics().height()
-        extra = 2 * line if self.show_lines else 0  # two rows of marker frequencies
-        return QRectF(56, 6 + 2 * line + extra, self.width() - 112,
-                      self.height() - 20 - 6 * line - extra)
+        """The grid. Above it: the legend (more rows only if it must wrap), and
+        one row kept for marker frequencies whether marker lines are on or not,
+        so turning them on and off doesn't change the grid's size. Labels that
+        need more rows hang just inside the top of the grid."""
+        fm = QFontMetrics(self.font_)
+        line = fm.height()
+        left, width = 56, self.width() - 112
+        top = 6 + self.legend_rows(fm) * line + 4 + line + 3
+        bottom = self.height() - 14 - 4 * line
+        return QRectF(left, top, width, max(20, bottom - top))
+
+    def legend_entries(self):
+        return [(t, f"T{n + 1} {t.label()}") for n, t in enumerate(self.traces)
+                if t.enabled and not is_chart(t)]
+
+    def legend_rows(self, fm):
+        rows, x = 1, 4
+        for _, text in self.legend_entries():
+            w = fm.horizontalAdvance(text) + 16
+            if x + w > self.width() and x > 4:
+                rows, x = rows + 1, 4
+            x += w
+        return rows
+
+    def label_layout(self, fm, left, width):
+        """Marker frequency labels for the top scale: (x of the label's left,
+        row 0 nearest the grid and up to 2 above it, text, selected), left to right."""
+        if self.sweep is None or not self.markers:
+            return []
+        freqs = self.sweep.freqs
+        n = len(freqs)
+        step = (freqs[-1] - freqs[0]) / (n - 1) if n > 1 else 0
+        texts = []
+        for m, i in enumerate(self.markers):
+            if i is None:
+                continue
+            x = left + width * (i / (n - 1) if n > 1 else 0.5)
+            text = fmt_measured(freqs[i], step).removesuffix(" MHz").replace(" ", "")
+            texts.append((x, text, m == self.selected))
+        bold = QFont(self.font_)
+        bold.setBold(True)
+        bold_fm = QFontMetrics(bold)  # the selected marker's label is drawn bold
+        placed, row_end = [], [-math.inf] * self.LABEL_ROWS
+        for x, text, selected in sorted(texts):
+            w = (bold_fm if selected else fm).horizontalAdvance(text)
+            lx = max(left - 20, min(x - w / 2, left + width + 40 - w))
+            # The lowest row with room; if none has, the one ending furthest left
+            row = next((r for r in range(self.LABEL_ROWS) if lx > row_end[r] + 6),
+                       min(range(self.LABEL_ROWS), key=lambda r: row_end[r]))
+            row_end[row] = lx + w
+            placed.append((lx, row, text, selected))
+        return placed
 
     def x_of(self, i, area):
         n = len(self.sweep.freqs)
@@ -513,14 +563,11 @@ class Plot(QWidget):
 
         visible = [(t, v) for t, v in zip(self.traces, self.values) if t.enabled and not is_chart(t)]
 
-        # Legend across the top, two rows
+        # Legend across the top, wrapping onto more rows if it must
         x, y = 4, 4
-        for n, t in enumerate(self.traces):
-            if not t.enabled or is_chart(t):
-                continue
-            text = f"T{n + 1} {t.label()}"
+        for t, text in self.legend_entries():
             w = p.fontMetrics().horizontalAdvance(text) + 16
-            if x + w > self.width():
+            if x + w > self.width() and x > 4:
                 x, y = 4, y + line
             p.setPen(QColor(t.colour))
             p.drawText(QPointF(x, y + p.fontMetrics().ascent()), text)
@@ -619,33 +666,22 @@ class Plot(QWidget):
         """A dashed line through each marker, the selected one bolder, with the
         marker's frequency above the grid as a second frequency scale."""
         fm = p.fontMetrics()
-        freqs = self.sweep.freqs
-        step = (freqs[-1] - freqs[0]) / (len(freqs) - 1) if len(freqs) > 1 else 0
-        row_y = [area.top() - 3 - fm.descent(), area.top() - 3 - fm.descent() - fm.height()]
-        row_end = [-math.inf, -math.inf]  # right edge of the last label in each row
-        # The selected marker last, so its line and label are on top
-        order = sorted((m for m, i in enumerate(self.markers) if i is not None),
-                       key=lambda m: (m == self.selected, self.markers[m]))
-        texts = []
-        for m in order:
-            i, selected = self.markers[m], m == self.selected
-            x = self.x_of(i, area)
-            if not labels:
-                if selected:
+        if not labels:
+            # The selected marker last, so its line is on top
+            order = sorted((m for m, i in enumerate(self.markers) if i is not None),
+                           key=lambda m: (m == self.selected, self.markers[m]))
+            for m in order:
+                x = self.x_of(self.markers[m], area)
+                if m == self.selected:
                     p.setPen(QPen(Qt.GlobalColor.white, 2, Qt.PenStyle.DashLine))
                 else:
                     p.setPen(QPen(QColor(200, 200, 200), 1, Qt.PenStyle.DashLine))
                 p.drawLine(QPointF(x, area.top()), QPointF(x, area.bottom()))
-            text = fmt_measured(freqs[i], step).removesuffix(" MHz").replace(" ", "")
-            texts.append((x, text, selected))
-        if not labels:
             return
-        # Place labels left to right: the lower row if there is room, else the upper
-        for x, text, selected in sorted(texts):
-            w = fm.horizontalAdvance(text)
-            left = max(area.left() - 20, min(x - w / 2, area.right() + 40 - w))
-            row = 0 if left > row_end[0] + 6 else 1 if left > row_end[1] + 6 else 0
-            row_end[row] = left + w
+        # Row 0 sits above the grid; any further rows just inside its top edge
+        row_y = [area.top() - 3 - fm.descent()] + \
+                [area.top() + 3 + fm.ascent() + (k - 1) * fm.height() for k in range(1, self.LABEL_ROWS)]
+        for left, row, text, selected in self.label_layout(fm, area.left(), area.width()):
             font = p.font()
             font.setBold(selected)
             p.setFont(font)
@@ -1525,9 +1561,6 @@ class SweepControls(QWidget):
 
         self.band_row = QHBoxLayout()
         self.band_buttons = []
-        edit = QPushButton("Edit...")
-        edit.setToolTip("Edit the band list in a text editor")
-        edit.clicked.connect(self.edit_bands)
         self.watcher = QFileSystemWatcher()
         self.watcher.fileChanged.connect(self.reload_bands)
 
@@ -1537,12 +1570,8 @@ class SweepControls(QWidget):
         self.back_button.setToolTip("Go back to the previous settings: range, points, "
                                     "IF bandwidth and the NanoVNA's markers")
         self.back_button.clicked.connect(self.back)
-        self.history_button = QToolButton(text="History")
-        self.history_button.setToolTip("Recent settings to go back to")
-        self.history_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         row = QHBoxLayout()
         row.addWidget(self.back_button)
-        row.addWidget(self.history_button)
         row.addSpacing(8)
         for label, w in (("Start", self.start), ("Stop", self.stop), ("Centre", self.center),
                          ("Span", self.span), ("Points", self.points), ("IF bandwidth", self.ifbw)):
@@ -1555,7 +1584,6 @@ class SweepControls(QWidget):
         bands = QHBoxLayout()
         bands.addWidget(QLabel("Bands"))
         bands.addLayout(self.band_row)
-        bands.addWidget(edit)
         bands.addStretch(1)
         self.average = QComboBox()
         self.average.addItems([str(n) for n in AVERAGES])
@@ -1563,19 +1591,6 @@ class SweepControls(QWidget):
                                 "readings, but slower to follow changes")
         bands.addWidget(QLabel("Average"))
         bands.addWidget(self.average)
-        bands.addSpacing(12)
-        bands.addWidget(QLabel("Calibration"))
-        for title, signal, tip in (("Recall", self.recall, "Load a saved calibration slot on the NanoVNA"),
-                                   ("Save", self.save_slot, "Save the NanoVNA's calibration and settings to a slot")):
-            button = QToolButton(text=title + " ▾")
-            button.setToolTip(tip)
-            button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-            button.setStyleSheet("QToolButton::menu-indicator { image: none; }")
-            menu = QMenu(button)
-            for slot in range(CAL_SLOTS):
-                menu.addAction(f"Slot {slot}").triggered.connect(lambda _, slot=slot, signal=signal: signal.emit(slot))
-            button.setMenu(menu)
-            bands.addWidget(button)
         grid.addLayout(bands, 1, 0)
 
         # Slider bar, between inputs that set the bar's own range
@@ -1807,10 +1822,10 @@ class MainWindow(QMainWindow):
         self.pause.setCheckable(True)
         self.pause.setToolTip("Stop updating the display")
         self.pause.toggled.connect(self.set_paused)
-        self.show_values = QCheckBox("Values on plot")
+        self.show_values = QCheckBox("Plot values")
         self.show_values.setToolTip("Show each marker's value beside its flag on the rectangular plot")
         self.show_values.toggled.connect(self.set_show_values)
-        self.show_chart_values = QCheckBox("Values on Smith/polar")
+        self.show_chart_values = QCheckBox("Chart values")
         self.show_chart_values.setToolTip("Show each marker's value beside its flag on the Smith or polar chart")
         self.show_chart_values.toggled.connect(self.set_show_chart_values)
         self.show_lines = QCheckBox("Marker lines")
@@ -1845,7 +1860,8 @@ class MainWindow(QMainWindow):
         title.addWidget(self.show_values)
         title.addWidget(self.show_chart_values)
         title.addWidget(self.show_lines)
-        title.addStretch(1)
+        title.addStretch(1)  # the snapshot label and button are added at the right
+        self.title_row = title
         bottom = QWidget()
         bottom_layout = QVBoxLayout(bottom)
         bottom_layout.setContentsMargins(4, 0, 4, 0)
@@ -1860,33 +1876,18 @@ class MainWindow(QMainWindow):
         self.controls = SweepControls()
         self.controls.message.connect(lambda m: self.statusBar().showMessage(m, 5000))
         self.snap_label = QLineEdit(self.settings.value("snap_label", ""))
-        self.snap_label.setPlaceholderText("label")
+        self.snap_label.setPlaceholderText("snapshot label")
         self.snap_label.setToolTip("Start of the snapshot file names")
         self.snap_label.setMinimumWidth(100)
         self.snap_label.setMaximumWidth(160)
         self.snap_label.returnPressed.connect(self.snapshot)
-        snap = QToolButton(text="Snapshot")
-        snap.setToolTip("Save the display as PNG, the marker readings as CSV, and (if chosen) "
-                        "the whole sweep as Touchstone .s2p (Ctrl+S)")
-        snap.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        snap = QPushButton("Snapshot")
+        snap.setToolTip("Save the display as PNG, the marker readings as CSV, and (if chosen "
+                        "in the File menu) the whole sweep as Touchstone .s2p (Ctrl+S)")
         snap.clicked.connect(self.snapshot)
-        snap_menu = QMenu(snap)
-        self.snap_folder_action = snap_menu.addAction("Folder…")
-        self.snap_folder_action.triggered.connect(self.choose_snapshot_folder)
-        self.snap_s2p = snap_menu.addAction("Also save the sweep as Touchstone (.s2p)")
-        self.snap_s2p.setCheckable(True)
-        self.snap_s2p.setChecked(self.settings.value("snap_s2p", True, type=bool))
-        self.snap_s2p.toggled.connect(lambda on: self.settings.setValue("snap_s2p", on))
-        snap_menu.addSeparator()
-        snap_menu.addAction("Copy the display to the clipboard").triggered.connect(self.copy_display)
-        snap_menu.addAction("Open the folder").triggered.connect(
-            lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.snapshot_folder()))))
-        snap.setMenu(snap_menu)
-        QShortcut(QKeySequence("Ctrl+S"), self, self.snapshot)
-        self.controls.top_row.addWidget(self.snap_label)
-        self.controls.top_row.addWidget(snap)
+        self.title_row.addWidget(self.snap_label)
+        self.title_row.addWidget(snap)
         self.controls.top_row.addWidget(self.pause)
-        self.update_folder_action()
 
         self.averaging = []  # recent raw sweeps with the current settings, for averaging
         self.controls.average.setCurrentText(str(self.settings.value("average", 1, type=int)))
@@ -1935,9 +1936,7 @@ class MainWindow(QMainWindow):
         self.controls.back.connect(lambda: self.go_to(len(self.history) - 2))
         self.controls.drag_started.connect(self.hold_history)
         self.controls.drag_finished.connect(lambda: setattr(self, "hold_until", time.monotonic() + 3))
-        self.history_menu = QMenu(self)
-        self.history_menu.aboutToShow.connect(self.fill_history_menu)
-        self.controls.history_button.setMenu(self.history_menu)
+        self.build_menus()
         self.update_back()
         self.controls.command.connect(self.device.send)
         self.device.device_setup.connect(self.on_device_setup)
@@ -2029,7 +2028,7 @@ class MainWindow(QMainWindow):
         return Path(self.settings.value("snap_folder", str(Path(pictures or Path.home()) / "NanoVNA")))
 
     def update_folder_action(self):
-        self.snap_folder_action.setText(f"Folder: {self.snapshot_folder()}…")
+        self.snap_folder_action.setText(f"Snapshot folder: {self.snapshot_folder()}…")
 
     def choose_snapshot_folder(self):
         folder = QFileDialog.getExistingDirectory(self, "Snapshot folder", str(self.snapshot_folder()))
@@ -2212,9 +2211,82 @@ class MainWindow(QMainWindow):
                 text += "; NanoVNA markers " + ", ".join(device)
         return text
 
+    def build_menus(self):
+        """File, Sweep, Device and Help menus for the less used commands."""
+        bar = self.menuBar()
+
+        file = bar.addMenu("&File")
+        act = file.addAction("&Snapshot")
+        act.setShortcut(QKeySequence("Ctrl+S"))
+        act.triggered.connect(self.snapshot)
+        self.snap_folder_action = file.addAction("Snapshot folder…")
+        self.snap_folder_action.triggered.connect(self.choose_snapshot_folder)
+        self.update_folder_action()
+        self.snap_s2p = file.addAction("Snapshots include the sweep as Touchstone (.s2p)")
+        self.snap_s2p.setCheckable(True)
+        self.snap_s2p.setChecked(self.settings.value("snap_s2p", True, type=bool))
+        self.snap_s2p.toggled.connect(lambda on: self.settings.setValue("snap_s2p", on))
+        file.addAction("Open the snapshot folder").triggered.connect(
+            lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.snapshot_folder()))))
+        act = file.addAction("&Copy the display")
+        act.setShortcut(QKeySequence("Ctrl+Shift+C"))
+        act.triggered.connect(self.copy_display)
+        file.addSeparator()
+        act = file.addAction("&Quit")
+        act.setShortcut(QKeySequence("Ctrl+Q"))
+        act.triggered.connect(self.close)
+
+        sweep = bar.addMenu("&Sweep")
+        self.back_action = sweep.addAction("&Back to the previous settings")
+        self.back_action.setShortcut(QKeySequence("Alt+Left"))
+        self.back_action.triggered.connect(self.controls.back)
+        history = sweep.addMenu("&History")
+        history.aboutToShow.connect(self.fill_history_menu)
+        self.history_menu = history
+        sweep.addSeparator()
+        pause = sweep.addAction("&Pause the display")
+        pause.setCheckable(True)
+        pause.setShortcut(QKeySequence("Ctrl+P"))
+        pause.toggled.connect(self.pause.setChecked)
+        self.pause.toggled.connect(pause.setChecked)
+        sweep.addSeparator()
+        sweep.addAction("&Edit the band list…").triggered.connect(self.controls.edit_bands)
+
+        device = bar.addMenu("&Device")
+        cal = device.addMenu("&Calibration")
+        for title, slot_action in (("&Recall slot", self.recall_slot), ("&Save to slot", self.save_slot)):
+            sub = cal.addMenu(title)
+            for slot in range(CAL_SLOTS):
+                sub.addAction(f"Slot {slot}").triggered.connect(lambda _, slot=slot, f=slot_action: f(slot))
+
+        help_ = bar.addMenu("&Help")
+        help_.addAction("&Keyboard and mouse").triggered.connect(self.show_help)
+        help_.addAction("&About").triggered.connect(lambda: QMessageBox.about(
+            self, "About NanoVNA Viewer",
+            "<b>NanoVNA Viewer</b><p>Live display of a NanoVNA-H4's measurements, with every "
+            "marker read on every trace.</p><p>Tested with DiSlord firmware 1.2.14.</p>"))
+
+    def show_help(self):
+        QMessageBox.information(self, "Keyboard and mouse", """<table>
+<tr><td>Ctrl+S</td><td>Snapshot</td></tr>
+<tr><td>Ctrl+Shift+C</td><td>Copy the display</td></tr>
+<tr><td>Ctrl+P</td><td>Pause the display</td></tr>
+<tr><td>Alt+Left</td><td>Back to the previous settings</td></tr>
+<tr><td>Ctrl+Q</td><td>Quit</td></tr>
+<tr><td colspan=2><br><b>On the plot or chart</b></td></tr>
+<tr><td>Click a flag</td><td>Select its marker; drag to move it</td></tr>
+<tr><td>Left / Right</td><td>Step the selected marker one point</td></tr>
+<tr><td>Escape, or click outside</td><td>Select no marker</td></tr>
+<tr><td colspan=2><br><b>In the traces grid</b></td></tr>
+<tr><td>Click a swatch</td><td>Show or hide the trace</td></tr>
+<tr><td>Right-click a swatch</td><td>Colour, remove</td></tr>
+<tr><td>Click a marker column</td><td>Select the marker</td></tr>
+</table>""")
+
     def update_back(self):
         has = len(self.history) > 1
         self.controls.back_button.setEnabled(has)
+        self.back_action.setEnabled(has)
         if has:
             self.controls.back_button.setToolTip("Go back to " + self.describe(self.history[-2]))
 
