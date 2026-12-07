@@ -25,7 +25,7 @@ refuses a port another program has open and locks it against new ones.
    markers only on its first run.
 2. **All drawing uses Qt (`QPainter`), with no plotting library.** That copies
    the NanoVNA look (black background, dotted graticule, coloured traces,
-   numbered marker flags) and needs only PyQt6 and pyserial. Plain Python is
+   marker triangles) and needs only PyQt6 and pyserial. Plain Python is
    fast enough at 401 points.
 3. **Read the device's data; don't `scan`.** See "Device behaviour" below.
 4. **The device's own markers are looked after.** Changing the sweep moves
@@ -43,20 +43,22 @@ refuses a port another program has open and locks it against new ones.
 |  Rectangular plot                         |  Smith / polar chart         |
 |  (hidden if only chart traces are shown)  |  (shown when a trace uses it)|
 +-------------------------------------------+------------------------------+
-| Traces and markers [Add trace] [Add marker] [Remove marker]              |
-|   ☐ Plot values ☐ Chart values ☐ Marker lines   [snapshot label][Snapshot]|
-| Trace Source Format /div Ref line Axis Decimals | M1     | M2    | M3 Δ M1 |
-|                     Marker frequency (MHz)      | 7.10 ▾ | 7.40 ▾| 6.80 ▾  |
-|                     Δf from its reference       |        |       | -0.30 MHz|
-| ■ T1  S11  SWR    0.5   0.0   ☑    2            |  1.20  |  5.13 | Δ +4.23 |
-| ■ T2  S11  SMITH  …     …     ☐    1            | 60+j0 Ω| …     | …       |
+| Traces and markers [Add trace] [Store memory] [Add marker] [Remove marker]|
+|   ☐ Marker lines                                [snapshot label][Snapshot]|
+| Trace Source Format /div Ref Axis Values Decimals | M1     | M2    | M3 Δ M1 |
+|                     Marker frequency (MHz)        | 7.10 ▾ | 7.40 ▾| 6.80 ▾  |
+|                     Δf from its reference         |        |       | -0.30 MHz|
+| ■ T1  S11  SWR    0.5  0.0  ☑   ☑     2           |  1.20  |  5.13 | Δ +4.23 |
+| ■ T2  S11  SMITH  …    …    ☐   ☐     1           | 60+j0 Ω| …     | …       |
+| ■ T1a S11  SWR    0.5  0.0  ☐   ☑     2           |  1.41  |  4.02 | Δ +2.61 |
 +--------------------------------------------------------------------------+
 | status messages                    101 points · 4.4 sweeps/s · Connected |
 +--------------------------------------------------------------------------+
 ```
 
 The traces and markers row is one line in the window; it is split above only
-to fit. Window layout, the plot/chart split and all settings are kept between
+to fit. In the grid, "Ref" stands for the Ref line heading, and the Comment
+column, after the markers, is left out to fit. Window layout, the plot/chart split and all settings are kept between
 runs with `QSettings`. The narrowest the window can be is about 1130 px, set
 by the frequency row.
 
@@ -64,7 +66,7 @@ Less used commands are in the menu bar:
 
 | Menu | Items |
 |---|---|
-| File | Snapshot (Ctrl+S), snapshot folder, include Touchstone .s2p, open the snapshot folder, copy the display (Ctrl+Shift+C), quit (Ctrl+Q) |
+| File | Snapshot (Ctrl+S), snapshot folder, include Touchstone .s2p, open the snapshot folder, copy the display (Ctrl+Shift+C), copy the whole window (Ctrl+Alt+C), quit (Ctrl+Q) |
 | Sweep | Back (Alt+Left), History, Pause (Ctrl+P), edit the band list |
 | Device | Calibration: recall slot 0–6, save to slot 0–6 |
 | Help | Keyboard and mouse, About |
@@ -77,7 +79,11 @@ extra rows for crowded labels hang just inside the grid.
 
 Each trace has a colour swatch (click to show or hide; right-click for colour
 and remove), source, format, scale per division, reference line, an Axis tick
-(at most two traces show a scale, one each side of the plot) and decimal places.
+(at most two traces show a scale, one each side of the plot), a Values tick
+(label its markers with their readings on the plot or chart), decimal places,
+and a comment in the grid's last column, after the markers (kept with the
+trace, written at the top of a snapshot's CSV; memory traces start with when
+they were stored).
 
 | Format | Source | Value |
 |---|---|---|
@@ -95,8 +101,25 @@ and remove), source, format, scale per division, reference line, an Axis tick
 The reference line is the grid line (0 bottom, 8 top) where the format's
 reference value sits: 0 dB for LOGMAG, SWR 1, and so on.
 
+## Memory traces
+
+Store memory (Ctrl+M) keeps the current (averaged) sweep and adds a memory
+trace for each shown trace: T1a, T2a… for the first store, T1b, T2b… for the
+next. A memory keeps the raw S11 and S21, so its format and scale can be
+changed like any trace's. It is drawn by frequency, so after a range change it
+shows where it overlaps; its readings come from its point nearest each
+marker's frequency. Memory traces are paler shades of the original (the shade
+steps per store) and slightly thinner, and have no marker triangles; with Values
+ticked, each reading gets a dot on the memory's line. They are excluded from
+Search. Stored sweeps are kept in `memories.json` next to `bands.json`, and one
+is deleted when the last trace using it is removed.
+
 ## Markers
 
+- On the rectangular plot a marker is a small triangle on each live trace, with
+  its number and frequency ("M1 28.000") in a row above the grid; clicking
+  either selects it. On the Smith/polar chart it is a numbered flag. Marker
+  lines optionally add a dashed line down the plot through each marker.
 - Any number, each set by frequency: typed into its column, dragged on the
   plot or chart, or stepped with the arrow keys. Each sits on the nearest sweep
   point; one outside the sweep is shown as out of range until the sweep covers
@@ -128,11 +151,12 @@ Sweeps are held to 1.6 kHz – 2 GHz, what the device accepts.
 
 ## Snapshot
 
-Saves `<label>_YYYYMMDD_HHMMSS` in a chosen folder: `.png` (charts and grid),
+Saves `<label>_YYYYMMDD_HHMMSS` in a chosen folder: `_plot.png` (the charts),
+`_window.png` (the whole window inside its frame),
 `.csv` (each marker's frequency and readings as numbers) and optionally `.s2p`
 (the whole sweep; S12 and S22 written as 0, as the NanoVNA does not measure
 them). The File menu sets the folder and the .s2p option, and copies the
-display to the clipboard.
+charts and grid, or the whole window, to the clipboard.
 
 ## Data flow
 
@@ -165,6 +189,12 @@ Found on a NanoVNA-H4 with DiSlord firmware 1.2.14, and relied on above.
 | Sweep time grows with narrower IF bandwidth: 0.22 s at 4000 Hz, 0.45 s at 1000 Hz, 2.3 s at 100 Hz (101 points) | About 20 s at 10 Hz |
 | Abandoning a command while the device is still sending (for example killing the program) left it unresponsive until power cycled | On quit, the command in progress is allowed to finish |
 | `capture` back to back stalls the device's sweep | The grab app waits 0.2 s between captures |
+
+## Screenshots
+
+`docs/make_screenshots.py` retakes the README's screenshots in `docs/images`
+from a live NanoVNA (both apps closed). It draws off screen with throwaway
+settings, only reads from the device, and checks the device is unchanged.
 
 ## Not done
 

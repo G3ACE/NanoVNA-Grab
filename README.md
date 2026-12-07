@@ -12,7 +12,7 @@ two ways:
   number of markers, and every marker's reading on every trace at once, which
   the NanoVNA's own screen can't do.
 
-![The viewer, measuring an antenna from 10 to 210 MHz](docs/images/viewer.png)
+![The viewer, sweeping from 10 to 210 MHz](docs/images/viewer.png)
 
 Both were written for, and tested with, a NanoVNA-H4 running DiSlord's firmware
 version 1.2.14.
@@ -104,10 +104,10 @@ NanoVNA's own screen is set up.
    mouse.
 5. **The plot.** The measurements drawn against frequency.
 6. **The Smith chart.** It only appears when a trace uses it.
-7. **Buttons and switches** for traces and markers, and the **Snapshot** button
-   for saving.
+7. **Buttons** to add traces and markers and store memory traces, the **Marker
+   lines** switch, and the **Snapshot** button for saving.
 8. **The traces grid.** One row per trace (each line on the plot), with its
-   settings on the left.
+   settings on the left and a comment box on the right.
 9. **The markers**, one column each. The top row holds the marker's frequency,
    and below it are its readings on every trace.
 
@@ -214,7 +214,33 @@ Each row of the traces grid holds one trace's settings:
   SWR of 1.
 - **Axis**: tick it to show the trace's scale beside the plot. Two traces can
   have one, one on each side.
+- **Values**: tick it to label the trace's markers with their readings on the
+  plot or chart, so you can choose which traces are labelled.
 - **Decimals** sets how many decimal places the trace's readings show.
+- **Comment**, at the far right after the marker columns, is a note of your
+  own, such as "before trimming". It's kept with the trace and included in
+  snapshots. Memory traces start with a note of when they were stored.
+
+### Memory traces: comparing before and after
+
+Click **Store memory** (Ctrl+M) to keep a copy of the traces you're looking
+at, so you can compare later sweeps against it. Say you're trimming an
+antenna: store a memory, trim, and see at a glance how far the dip has moved.
+
+Each shown trace gets a memory copy in the traces grid, named after it with a
+letter: the first memory makes **T1a**, **T2a** and so on, and the next one
+**T1b**, **T2b**. Memory traces are drawn in a paler shade of the original
+colour, with a slightly thinner line, and without marker triangles to keep the
+plot clear. Their readings at every marker are in the grid as usual, and if you tick
+a memory trace's **Values**, its readings appear on the plot too, each beside a
+small dot on the memory's line.
+
+A memory keeps the measurement itself, not just the picture, so you can change
+a memory trace's format and scale like any other: a memory of an SWR trace can
+also be shown as return loss or on the Smith chart. If you change the
+frequency range, a memory shows wherever it overlaps the new range. Memories
+are kept when you close the viewer, until you remove them: right-click a
+memory trace's coloured square and choose **Remove trace**.
 
 ### Markers: reading exact values
 
@@ -225,9 +251,12 @@ column in the grid: its frequency is at the top, and below are its readings on
 every trace. Click **Add marker** to add one, then move it:
 
 - **Type a frequency** into its box (in MHz, or with a unit).
-- **On the plot or chart**, click its numbered flag to select it, then drag it,
-  or nudge it one point at a time with the arrow keys. Click outside the plot,
-  or press Escape, to let go.
+- **On the plot**, each marker is a small triangle on every trace, and its
+  number and frequency are along the top of the plot, as in "M1 28.000". Click
+  either to select the marker, then drag it, or nudge it one point at a time
+  with the arrow keys. On the Smith chart, markers are numbered flags instead.
+  Click outside the plot, or press Escape, to let go. The selected marker's
+  triangles are outlined in white and its label is bold.
 - **Click its column** in the grid to select it. The selected marker's column is
   highlighted.
 
@@ -250,18 +279,19 @@ Each marker's **▾** button has three more options:
   minimum.
 - **Remove marker** deletes it.
 
-Three switches above the grid change how markers are drawn: **Plot values**
-and **Chart values** label each marker with its reading on the plot or Smith
-chart, and **Marker lines** draws a line through every marker with its frequency
-along the top of the plot.
+To label markers with their readings on the plot or Smith chart, tick
+**Values** on the traces you want labelled. **Marker lines**, above the grid,
+draws a dashed line down the plot through every marker.
 
 ### Saving your work
 
 Type a name in the **snapshot label** box and click **Snapshot** (Ctrl+S).
-Three files are saved together, each starting with your label and the date and
-time:
+Several files are saved together, each starting with your label and the date
+and time:
 
-- **.png**: a picture of the plot, chart and grid, just as on screen.
+- **_plot.png**: a picture of just the plot (and the Smith chart, if shown).
+- **_window.png**: a picture of the whole window, with the frequency settings,
+  plot and traces grid together, just as on screen.
 - **.csv**: the markers' readings as numbers, which open in any spreadsheet.
 - **.s2p**: every measured point of the sweep as a Touchstone file, which other
   radio and simulation programs can read. The NanoVNA measures only two of the
@@ -269,8 +299,9 @@ time:
   NanoVNA software does.
 
 The **File** menu chooses the folder (normally `NanoVNA` in your Pictures
-folder), turns the .s2p file on or off, opens the folder, and copies the
-picture to the clipboard (Ctrl+Shift+C).
+folder), turns the .s2p file on or off, opens the folder, and copies a
+picture to the clipboard: the charts and grid (Ctrl+Shift+C), or the whole
+window (Ctrl+Alt+C).
 
 ![The File menu](docs/images/viewer-menu-file.png)
 
@@ -292,8 +323,10 @@ then switch between your saved slots:
 | Keys | Does |
 |---|---|
 | Ctrl+S | Snapshot |
-| Ctrl+Shift+C | Copy the display |
+| Ctrl+Shift+C | Copy the display (charts and grid) |
+| Ctrl+Alt+C | Copy the whole window |
 | Ctrl+P | Pause or resume the display |
+| Ctrl+M | Store the shown traces in memory |
 | Alt+Left | Back to the previous range |
 | Ctrl+Q | Quit |
 | ← → | Move the selected marker one point (click the plot first) |
