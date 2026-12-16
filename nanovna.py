@@ -1,14 +1,18 @@
 """Serial access to a NanoVNA-H4 running DiSlord firmware. No GUI code here."""
 
-import fcntl
 import os
-import termios
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 
 import serial
 from serial.tools import list_ports
+
+try:  # Unix only; Windows already gives one program sole use of a COM port
+    import fcntl
+    import termios
+except ImportError:
+    fcntl = termios = None
 
 USB_ID = (0x0483, 0x5740)  # STM32 virtual COM port used by the NanoVNA
 PROMPT = b"ch> "
@@ -31,7 +35,10 @@ class Sweep:
 
 
 def port_users(port):
-    """Other processes (of any program) that have the port open, as 'name (pid)'."""
+    """Other processes (of any program) that have the port open, as 'name (pid)'.
+    Only Linux can tell (from /proc); elsewhere this returns an empty list."""
+    if not os.path.isdir("/proc"):
+        return []
     real = os.path.realpath(port)
     users = []
     for pid in filter(str.isdigit, os.listdir("/proc")):
@@ -63,10 +70,11 @@ class NanoVNA:
         if users:
             raise NanoVNAError(f"{port} is in use by {', '.join(users)}")
         self.ser = serial.Serial(port, 115200, timeout=timeout, write_timeout=2, exclusive=True)
-        try:
-            fcntl.ioctl(self.ser.fileno(), termios.TIOCEXCL)  # also blocks minicom etc.
-        except OSError:
-            pass
+        if fcntl:
+            try:
+                fcntl.ioctl(self.ser.fileno(), termios.TIOCEXCL)  # also blocks minicom etc.
+            except OSError:
+                pass
         # Flush any half-typed command left in the device's shell
         self.ser.write(b"\r")
         time.sleep(0.2)
